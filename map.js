@@ -1482,6 +1482,7 @@ function routeSetupDropdown(inputId, dropdownId, onSelect) {
 }
 
 var _routeBothResults = null; // {safe, fastest}
+var _routeDisplayed = null;   // {route, type: 'safe'|'fastest'|'foot'} — route currently drawn
 
 function routeCalculate() {
     if (!routeFromCoords || !routeToCoords) {
@@ -1551,6 +1552,8 @@ function routeCalculate() {
         routeLine = L.geoJSON(result.geometry, {
             style: { color: '#3b82f6', weight: 5, opacity: 0.8 }
         }).addTo(map);
+        window.currentRoutePolyline = routeLine;
+        _routeDisplayed = { route: result, type: 'foot' };
 
         routeAddEndpointMarkers();
 
@@ -1635,6 +1638,8 @@ function routeSwitchDisplay(route, type) {
             color: type === 'safe' ? '#22c55e' : '#f59e0b', weight: 5, opacity: 0.8
         }).addTo(map);
     }
+    window.currentRoutePolyline = routeLine;
+    _routeDisplayed = { route: route, type: type };
 
     // Update result info
     var label = type === 'safe' ? '🚴 Ruta Segura' : '⚡ Ruta Rápida';
@@ -2013,6 +2018,8 @@ function routeDrawSafeRoute(result) {
 
 function routeClearFromMap() {
     if (routeLine) { map.removeLayer(routeLine); routeLine = null; }
+    window.currentRoutePolyline = null;
+    _routeDisplayed = null;
     if (routeStartMarker) { map.removeLayer(routeStartMarker); routeStartMarker = null; }
     if (routeEndMarker) { map.removeLayer(routeEndMarker); routeEndMarker = null; }
     document.getElementById('route-result').style.display = 'none';
@@ -2120,6 +2127,439 @@ function routeDirectionsTo(lat, lng, name) {
     });
 
     console.log('✓ Routing loaded (walk + bike)');
+})();
+
+// ============================================================================
+// LIVE NAVIGATION (follows any calculated route: safe, fastest or walk)
+// Does not change routing/scoring — only consumes route.coordinates ([lon, lat]).
+// ============================================================================
+
+var NAV_OFF_ROUTE_M = 40;          // distance from route considered "off-route"
+var NAV_OFF_ROUTE_MS = 5000;       // must stay off-route this long before recalculating
+var NAV_RECALC_COOLDOWN_MS = 20000;
+var NAV_ARRIVAL_M = 25;
+var NAV_GPS_WAIT_MS = 15000;
+var NAV_TURN_DEG = 30;
+var NAV_TURN_GROUP_M = 20;
+var NAV_DEFAULT_KMH = 15;
+
+window.navigationState = { active: false, routeType: null, destination: null };
+var _nav = null;           // internal state while navigating
+var _navStarting = false;  // guards double-press during async permission check
+var _navRestoreTimer = null;
+
+// ---------- geometry helpers ([lon, lat] points) ----------
+
+function navDist(a, b) {
+    var R = 6371000, toRad = Math.PI / 180;
+    var dLat = (b[1] - a[1]) * toRad, dLon = (b[0] - a[0]) * toRad;
+    var s = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+        + Math.cos(a[1] * toRad) * Math.cos(b[1] * toRad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+}
+
+function navBearing(a, b) {
+    var toRad = Math.PI / 180;
+    var lat1 = a[1] * toRad, lat2 = b[1] * toRad, dLon = (b[0] - a[0]) * toRad;
+    var y = Math.sin(dLon) * Math.cos(lat2);
+    var x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+    return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+
+// Normalise an angle difference to (-180, 180]
+function navAngleDiff(d) {
+    d = ((d + 180) % 360 + 360) % 360 - 180;
+    return d === -180 ? 180 : d;
+}
+
+// Clean coordinates, build cumulative distances and detect turns once per route
+function navPrepareRoute(route) {
+    var pts = [];
+    (route.coordinates || []).forEach(function (c) {
+        if (!pts.length || navDist(pts[pts.length - 1], c) > 2) pts.push(c);
+    });
+    var cum = [0];
+    for (var i = 1; i < pts.length; i++) cum.push(cum[i - 1] + navDist(pts[i - 1], pts[i]));
+    return { pts: pts, cum: cum, total: cum[cum.length - 1] || 0, turns: navDetectTurns(pts, cum) };
+}
+
+// A turn = net bearing change > 30° at a vertex. Vertices whose changes lie within
+// ~20 m of each other are grouped so one real turn yields one instruction.
+function navDetectTurns(pts, cum) {
+    var n = pts.length, turns = [];
+    if (n < 3) return turns;
+    var bearings = [];
+    for (var i = 0; i < n - 1; i++) bearings.push(navBearing(pts[i], pts[i + 1]));
+    var delta = function (v) { return navAngleDiff(bearings[v] - bearings[v - 1]); };
+
+    var v = 1;
+    while (v <= n - 2) {
+        if (Math.abs(delta(v)) < 8) { v++; continue; }
+        var start = v, last = v, j = v + 1;
+        while (j <= n - 2 && cum[j] - cum[last] < NAV_TURN_GROUP_M && cum[j] - cum[start] < 2 * NAV_TURN_GROUP_M) {
+            if (Math.abs(delta(j)) >= 8) last = j;
+            j++;
+        }
+        var net = navAngleDiff(bearings[last] - bearings[start - 1]);
+        if (Math.abs(net) > NAV_TURN_DEG) {
+            turns.push({ along: (cum[start] + cum[last]) / 2, angle: net });
+        }
+        v = last + 1;
+    }
+    return turns;
+}
+
+// Snap a position to the nearest point on the route's segments (local planar approx.)
+function navSnap(geo, lat, lon) {
+    var k = Math.PI / 180 * 6371000, cosLat = Math.cos(lat * Math.PI / 180);
+    var best = null;
+    for (var i = 0; i < geo.pts.length - 1; i++) {
+        var ax = (geo.pts[i][0] - lon) * cosLat * k, ay = (geo.pts[i][1] - lat) * k;
+        var bx = (geo.pts[i + 1][0] - lon) * cosLat * k, by = (geo.pts[i + 1][1] - lat) * k;
+        var dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+        var t = len2 > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+        var px = ax + t * dx, py = ay + t * dy;
+        var d = Math.sqrt(px * px + py * py);
+        if (!best || d < best.dist) best = { idx: i, t: t, dist: d };
+    }
+    if (!best) return null;
+    var a = geo.pts[best.idx], b = geo.pts[best.idx + 1];
+    best.point = [a[0] + best.t * (b[0] - a[0]), a[1] + best.t * (b[1] - a[1])];
+    best.along = geo.cum[best.idx] + best.t * (geo.cum[best.idx + 1] - geo.cum[best.idx]);
+    return best;
+}
+
+// Point on the route at a given distance along it
+function navPointAt(geo, along) {
+    if (along <= 0) return geo.pts[0];
+    for (var i = 0; i < geo.pts.length - 1; i++) {
+        if (geo.cum[i + 1] >= along) {
+            var seg = geo.cum[i + 1] - geo.cum[i];
+            var t = seg > 0 ? (along - geo.cum[i]) / seg : 0;
+            var a = geo.pts[i], b = geo.pts[i + 1];
+            return [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+        }
+    }
+    return geo.pts[geo.pts.length - 1];
+}
+
+function navRoundDist(m) {
+    return m < 100 ? Math.round(m / 10) * 10 : Math.round(m / 50) * 50;
+}
+
+function navInstruction(geo, along) {
+    for (var i = 0; i < geo.turns.length; i++) {
+        var turn = geo.turns[i];
+        if (turn.along < along - 3) continue;
+        var a = turn.angle, verb;
+        if (Math.abs(a) > 150) verb = 'Da la vuelta';
+        else if (a > 0) verb = 'Gira a la derecha';
+        else verb = 'Gira a la izquierda';
+        var d = navRoundDist(Math.max(0, turn.along - along));
+        return d <= 0 ? verb + ' ahora' : verb + ' en ' + d + ' m';
+    }
+    return 'Llegando a tu destino';
+}
+
+// Average speed (km/h) over the last ~30 s of fixes, or null
+function navMeasuredSpeed() {
+    var h = _nav.history;
+    if (h.length < 2) return null;
+    var span = (h[h.length - 1].t - h[0].t) / 1000;
+    if (span < 5) return null;
+    var d = 0;
+    for (var i = 1; i < h.length; i++) d += navDist(h[i - 1].p, h[i].p);
+    return (d / span) * 3.6;
+}
+
+// ---------- UI ----------
+
+function navSetStatus(text, warn) {
+    var el = document.getElementById('nav-status');
+    el.textContent = text;
+    el.classList.toggle('warn', !!warn);
+}
+
+function navShowCard(show) {
+    document.getElementById('route-panel-body').style.display = show ? 'none' : '';
+    document.getElementById('nav-card').style.display = show ? 'block' : 'none';
+}
+
+function navDrawRoute(route, type) {
+    if (type === 'foot') {
+        if (routeLine) { map.removeLayer(routeLine); routeLine = null; }
+        var latlngs = route.coordinates.map(function (c) { return [c[1], c[0]]; });
+        routeLine = L.polyline(latlngs, { color: '#3b82f6', weight: 5, opacity: 0.8 }).addTo(map);
+        window.currentRoutePolyline = routeLine;
+        _routeDisplayed = { route: route, type: 'foot' };
+    } else {
+        routeSwitchDisplay(route, type); // updates routeLine + currentRoutePolyline
+    }
+    if (_nav && _nav.doneLine) _nav.doneLine.bringToFront();
+}
+
+// ---------- wake lock ----------
+
+function navRequestWakeLock() {
+    if (!_nav || !('wakeLock' in navigator)) return;
+    navigator.wakeLock.request('screen').then(function (lock) {
+        if (!_nav || !_nav.active) { lock.release().catch(function () {}); return; }
+        _nav.wakeLock = lock;
+    }).catch(function () { /* unsupported / denied: ignore */ });
+}
+
+document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && _nav && _nav.active) navRequestWakeLock();
+});
+
+// ---------- core loop ----------
+
+function navOnPosition(pos) {
+    if (!_nav || !_nav.active) return;
+    var now = Date.now();
+    var p = [pos.coords.longitude, pos.coords.latitude];
+    var latlng = [p[1], p[0]];
+    var first = !_nav.lastFix;
+    _nav.lastFix = { p: p, t: now };
+
+    _nav.history.push({ p: p, t: now });
+    while (_nav.history.length && now - _nav.history[0].t > 30000) _nav.history.shift();
+
+    if (!_nav.userMarker) {
+        _nav.userMarker = L.marker(latlng, {
+            icon: L.divIcon({ html: '<div class="nav-user-dot"></div>', className: '', iconSize: [26, 26], iconAnchor: [13, 13] }),
+            zIndexOffset: 2000, interactive: false
+        }).addTo(map);
+    } else {
+        _nav.userMarker.setLatLng(latlng);
+    }
+
+    navEvaluate(now);
+    if (!_nav.active) return; // arrived
+
+    // Follow the user, centring slightly ahead along the route
+    if (now >= _nav.followPausedUntil) {
+        var target = latlng;
+        if (_nav.snap && _nav.snap.dist <= NAV_OFF_ROUTE_M) {
+            var ahead = navPointAt(_nav.geo, _nav.snap.along + 60);
+            target = [(p[1] + ahead[1]) / 2, (p[0] + ahead[0]) / 2];
+        }
+        if (first) map.setView(target, Math.max(map.getZoom(), 17));
+        else map.panTo(target, { animate: true, duration: 0.5 });
+    }
+}
+
+function navEvaluate(now) {
+    if (!_nav || !_nav.active || !_nav.lastFix) return;
+    var p = _nav.lastFix.p;
+    var geo = _nav.geo;
+    var snap = navSnap(geo, p[1], p[0]);
+    if (!snap) return;
+    _nav.snap = snap;
+
+    // Arrival: near the destination, or at the end of the route
+    var dest = [_nav.destination[1], _nav.destination[0]];
+    if (navDist(p, dest) <= NAV_ARRIVAL_M
+        || (geo.total - snap.along <= NAV_ARRIVAL_M && navDist(p, geo.pts[geo.pts.length - 1]) <= NAV_ARRIVAL_M)) {
+        navArrive();
+        return;
+    }
+
+    // Progress
+    var remainingM = Math.max(0, geo.total - snap.along);
+    var speed = navMeasuredSpeed();
+    var kmh = (speed && speed > 3) ? speed : NAV_DEFAULT_KMH;
+    document.getElementById('nav-remaining').textContent = (remainingM / 1000).toFixed(1);
+    document.getElementById('nav-eta').textContent = Math.max(remainingM > 0 ? 1 : 0, Math.round(remainingM / 1000 / kmh * 60));
+    document.getElementById('nav-instruction').textContent = navInstruction(geo, snap.along);
+
+    // Grey out the completed part of the route
+    var done = geo.pts.slice(0, snap.idx + 1).concat([snap.point]).map(function (c) { return [c[1], c[0]]; });
+    if (!_nav.doneLine) {
+        _nav.doneLine = L.polyline(done, { color: '#9ca3af', weight: 6, opacity: 0.95, interactive: false }).addTo(map);
+    } else {
+        _nav.doneLine.setLatLngs(done);
+    }
+
+    // Off-route detection
+    if (_nav.recalculating) return;
+    if (snap.dist > NAV_OFF_ROUTE_M) {
+        if (!_nav.offSince) _nav.offSince = now;
+        if (now - _nav.offSince >= NAV_OFF_ROUTE_MS && now - _nav.lastRecalcAt >= NAV_RECALC_COOLDOWN_MS) {
+            navRecalculate();
+            return;
+        }
+    } else {
+        _nav.offSince = null;
+    }
+    if (now >= _nav.statusHoldUntil) {
+        if (_nav.offSince && now - _nav.offSince >= NAV_OFF_ROUTE_MS) navSetStatus('Fuera de ruta', true);
+        else navSetStatus('Navegando', false);
+    }
+}
+
+function navTick() {
+    if (!_nav || !_nav.active) return;
+    var now = Date.now();
+    if (!_nav.lastFix) {
+        if (now - _nav.startedAt > NAV_GPS_WAIT_MS) {
+            navSetStatus('Buscando GPS…', true);
+            document.getElementById('nav-instruction').textContent = 'Buscando GPS…';
+        }
+        return;
+    }
+    navEvaluate(now); // re-checks off-route timer even when no new fix arrives
+}
+
+function navRecalculate() {
+    var ns = _nav;
+    ns.recalculating = true;
+    ns.lastRecalcAt = Date.now();
+    navSetStatus('Fuera de ruta — recalculando', true);
+
+    var prevFrom = routeFromCoords;
+    routeFromCoords = [ns.lastFix.p[1], ns.lastFix.p[0]];
+    routeToCoords = [ns.destination[0], ns.destination[1]];
+
+    var promise;
+    if (ns.routeType === 'safe') {
+        promise = new Promise(function (resolve) {
+            setTimeout(function () { // let the status repaint before the synchronous search
+                var r = null;
+                try {
+                    if (window.safeRoutingGraph) {
+                        r = calculateSafeRoute(routeFromCoords[0], routeFromCoords[1], routeToCoords[0], routeToCoords[1]);
+                    }
+                } catch (e) { console.error('Nav recalculation error:', e); }
+                resolve(r);
+            }, 30);
+        });
+    } else {
+        promise = routeFetchGraphHopper(ns.routeType === 'foot' ? 'foot' : 'bike');
+    }
+
+    promise.then(function (route) {
+        if (_nav !== ns || !ns.active) return;
+        ns.recalculating = false;
+        if (!route || !route.coordinates || route.coordinates.length < 2) {
+            routeFromCoords = prevFrom;
+            navSetStatus('No se pudo recalcular', true);
+            ns.statusHoldUntil = Date.now() + 5000;
+            return;
+        }
+        ns.route = route;
+        ns.geo = navPrepareRoute(route);
+        ns.offSince = null;
+        if (ns.routeType === 'safe') window.currentSafeRoute = route;
+        else if (ns.routeType === 'fastest') window.currentFastestRoute = route;
+        // Comparison tabs refer to the old routes — hide them
+        document.getElementById('route-comparison').style.display = 'none';
+        document.getElementById('route-from-input').value = 'Mi ubicación';
+        if (routeStartMarker) routeStartMarker.setLatLng(routeFromCoords);
+        navDrawRoute(route, ns.routeType);
+        navSetStatus('Navegando', false);
+        navEvaluate(Date.now());
+    });
+}
+
+function navArrive() {
+    navStop({ keepCard: true });
+    document.getElementById('nav-instruction').textContent = '🏁 Has llegado';
+    document.getElementById('nav-remaining').textContent = '0.0';
+    document.getElementById('nav-eta').textContent = '0';
+    navSetStatus('Has llegado', false);
+    if (typeof urShowToast === 'function') urShowToast('🏁 Has llegado a tu destino');
+    _navRestoreTimer = setTimeout(function () { navShowCard(false); }, 4000);
+}
+
+// ---------- start / stop ----------
+
+function navStart() {
+    if ((_nav && _nav.active) || _navStarting) return;
+    if (!_routeDisplayed || !_routeDisplayed.route || !_routeDisplayed.route.coordinates
+        || _routeDisplayed.route.coordinates.length < 2 || !routeToCoords) {
+        urShowToast('Calcula una ruta primero');
+        return;
+    }
+    if (!navigator.geolocation) { urShowToast('Activa la ubicación para navegar'); return; }
+
+    _navStarting = true;
+    var go = function () { _navStarting = false; navBegin(); };
+    var denied = function () { _navStarting = false; urShowToast('Activa la ubicación para navegar'); };
+
+    if (navigator.permissions && navigator.permissions.query) {
+        navigator.permissions.query({ name: 'geolocation' })
+            .then(function (st) { if (st.state === 'denied') denied(); else go(); })
+            .catch(go);
+    } else {
+        go();
+    }
+}
+
+function navBegin() {
+    clearTimeout(_navRestoreTimer);
+    var route = _routeDisplayed.route;
+    _nav = {
+        active: true,
+        route: route,
+        routeType: _routeDisplayed.type,
+        destination: [routeToCoords[0], routeToCoords[1]], // [lat, lon]
+        geo: navPrepareRoute(route),
+        startedAt: Date.now(),
+        lastFix: null, snap: null, history: [],
+        offSince: null, lastRecalcAt: 0, recalculating: false, statusHoldUntil: 0,
+        followPausedUntil: 0,
+        userMarker: null, doneLine: null, wakeLock: null,
+        watchId: null, tickId: null
+    };
+    window.navigationState = { active: true, routeType: _nav.routeType, destination: _nav.destination.slice() };
+
+    routeTogglePanel(true);
+    navShowCard(true);
+    document.getElementById('nav-instruction').textContent = 'Iniciando GPS…';
+    document.getElementById('nav-remaining').textContent = (_nav.geo.total / 1000).toFixed(1);
+    document.getElementById('nav-eta').textContent = Math.round(_nav.geo.total / 1000 / NAV_DEFAULT_KMH * 60);
+    navSetStatus('Iniciando GPS…', false);
+
+    _nav.dragHandler = function () { if (_nav) _nav.followPausedUntil = Date.now() + 10000; };
+    map.on('dragstart', _nav.dragHandler);
+
+    _nav.watchId = navigator.geolocation.watchPosition(navOnPosition, function (err) {
+        if (!_nav || !_nav.active) return;
+        if (err.code === 1) { // PERMISSION_DENIED
+            navStop();
+            urShowToast('Activa la ubicación para navegar');
+        }
+        // Timeout / unavailable: keep waiting; navTick shows "Buscando GPS…"
+    }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+
+    _nav.tickId = setInterval(navTick, 1000);
+    navRequestWakeLock();
+    console.log('▶ Navigation started (' + _nav.routeType + ')');
+}
+
+function navStop(opts) {
+    if (!_nav || !_nav.active) return;
+    var ns = _nav;
+    ns.active = false;
+    if (ns.watchId !== null) navigator.geolocation.clearWatch(ns.watchId);
+    clearInterval(ns.tickId);
+    if (ns.wakeLock) { ns.wakeLock.release().catch(function () {}); ns.wakeLock = null; }
+    if (ns.userMarker) map.removeLayer(ns.userMarker);
+    if (ns.doneLine) map.removeLayer(ns.doneLine);
+    map.off('dragstart', ns.dragHandler);
+    window.navigationState = { active: false, routeType: ns.routeType, destination: ns.destination.slice() };
+    if (!(opts && opts.keepCard)) navShowCard(false);
+    console.log('■ Navigation stopped');
+}
+
+(function () {
+    document.getElementById('nav-start-btn').addEventListener('click', navStart);
+    document.getElementById('nav-stop-btn').addEventListener('click', function () {
+        clearTimeout(_navRestoreTimer);
+        if (_nav && _nav.active) navStop();
+        else navShowCard(false); // dismiss the "Has llegado" card
+    });
 })();
 
 // ============================================================================

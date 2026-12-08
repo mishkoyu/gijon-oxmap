@@ -808,6 +808,78 @@
         }
         #route-clear-btn:hover { background: #e5e7eb; color: #374151; }
 
+        /* Live navigation */
+        #nav-start-btn {
+            width: 100%;
+            padding: 10px;
+            margin-bottom: 6px;
+            font-size: 14px;
+            font-weight: 700;
+            background: #111827;
+            color: #fff;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+        #nav-start-btn:hover { background: #000; }
+
+        #nav-card { text-align: center; }
+        #nav-instruction {
+            font-size: 24px;
+            font-weight: 800;
+            line-height: 1.2;
+            color: #000;
+            background: #fef08a;
+            border: 2px solid #000;
+            border-radius: 8px;
+            padding: 12px 8px;
+            margin-bottom: 10px;
+        }
+        #nav-stats {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 8px;
+        }
+        #nav-stats > div {
+            flex: 1;
+            background: #f3f4f6;
+            border-radius: 6px;
+            padding: 6px 4px;
+        }
+        #nav-stats span {
+            display: block;
+            font-size: 22px;
+            font-weight: 800;
+            color: #000;
+        }
+        #nav-stats small { font-size: 11px; color: #374151; font-weight: 600; }
+        #nav-status {
+            font-size: 14px;
+            font-weight: 700;
+            color: #065f46;
+            margin-bottom: 10px;
+        }
+        #nav-status.warn { color: #b91c1c; }
+        #nav-stop-btn {
+            width: 100%;
+            padding: 12px;
+            font-size: 16px;
+            font-weight: 800;
+            background: #dc2626;
+            color: #fff;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+        .nav-user-dot {
+            width: 20px;
+            height: 20px;
+            background: #7c3aed;
+            border: 3px solid #fff;
+            border-radius: 50%;
+            box-shadow: 0 0 0 3px rgba(124,58,237,0.35), 0 2px 6px rgba(0,0,0,0.4);
+        }
+
         /* Desktop: layer-controls below search bar + route panel */
         @media (min-width: 769px) {
             .layer-controls {
@@ -1921,6 +1993,7 @@
             <span style="font-weight:600;font-size:13px">🧭 Cómo llegar</span>
             <button id="route-panel-close" title="Cerrar">×</button>
         </div>
+        <div id="route-panel-body">
         <div class="route-field">
             <label>Desde</label>
             <div class="route-input-row">
@@ -1958,7 +2031,18 @@
                     <button class="route-info-btn" id="route-info-btn" title="Información sobre rutas">?</button>
                 </div>
             </div>
+            <button id="nav-start-btn">▶ Iniciar navegación</button>
             <button id="route-clear-btn">✕ Borrar ruta</button>
+        </div>
+        </div>
+        <div id="nav-card" style="display:none">
+            <div id="nav-instruction">Buscando GPS…</div>
+            <div id="nav-stats">
+                <div><span id="nav-remaining">–</span><small>km restantes</small></div>
+                <div><span id="nav-eta">–</span><small>min</small></div>
+            </div>
+            <div id="nav-status">Buscando GPS…</div>
+            <button id="nav-stop-btn">■ Detener</button>
         </div>
     </div>
 

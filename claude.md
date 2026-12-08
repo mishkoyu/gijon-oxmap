@@ -325,6 +325,25 @@ DELETE /api/reimaginacion-variants/{id}/delete-with-token/  Soft delete (anonymo
 - High accuracy mode (GPS on mobile)
 - Pans to user location at zoom 17
 
+### 9. Live Navigation (Track 1)
+
+**Concept:** After a route is calculated in the 🧭 "Cómo llegar" panel (safe, fastest or walk), "▶ Iniciar navegación" gives live guidance with the phone mounted on the bike. It only reads `route.coordinates` (`[lon, lat]`), so it does not depend on whether the route came from the safe-routing graph or GraphHopper. Routing, graph building and scoring are untouched.
+
+**How it works (all in `map.js`, section "LIVE NAVIGATION"):**
+- `navigator.geolocation.watchPosition` (high accuracy) moves a purple "you are here" marker. The map follows the user, centred slightly ahead along the route. Following pauses for 10 s after the user drags the map.
+- `navSnap()` snaps the position to the nearest point on the route *segments*. Remaining distance is summed along the route. ETA uses 15 km/h, or the measured speed over the last 30 s if it is above 3 km/h. The completed part is drawn grey.
+- `navDetectTurns()` runs once per route. A turn is a net bearing change above 30°, with vertices within ~20 m grouped into one turn. Right is 30–150°, left is -30 to -150°, and beyond ±150° is "Da la vuelta". Distances are rounded to 10 m under 100 m and to 50 m otherwise. Turns are approximate, with no street names.
+- Off-route means more than 40 m from the route for 5 s in a row. It then recalculates from the current position with the same route type (`calculateSafeRoute` / `routeFetchGraphHopper`), at most once every 20 s. On failure it keeps the old route and shows "No se pudo recalcular".
+- Arrival is within 25 m of the destination or of the route end. It shows "Has llegado" and stops automatically.
+- Screen Wake Lock is requested on start and again when the page becomes visible. It is silently skipped if unsupported.
+- "■ Detener" clears the watcher, wake lock, marker and grey overlay. The drawn route stays on the map.
+
+**State:** `window.navigationState = {active, routeType, destination}`. The drawn route layer is `window.currentRoutePolyline`, and the displayed route is `_routeDisplayed = {route, type}`, set in `routeSwitchDisplay()` and the walk branch of `routeCalculate()`.
+
+**Markup:** `#route-panel-body` (normal panel) and `#nav-card` (navigation card) in `index.html`. The `#nav-start-btn` button lives inside `#route-result`, so it is only visible when a route is shown.
+
+**Requires HTTPS** for geolocation on phones (works on the Render site and on `localhost`).
+
 ---
 
 ## Layer Panel Organization
@@ -387,7 +406,7 @@ ESTADO DE REPORTES (legend, collapsible)
 ```
 gijon-oxmap/
 ├── index.html                  # Main page, all CSS/JS
-├── map.js                      # Core map logic (955+ lines)
+├── map.js                      # Core map logic, routing + live navigation
 ├── user-reports.js             # Citizen reporting system (~2300 lines)
 ├── education-layers.js         # Public schools layers
 ├── reimagina-form.js           # Reimagina Gijón form + gallery UI
@@ -684,6 +703,14 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
+**v0.4 - Live Navigation (December 2026)**
+- "Iniciar navegación" for calculated routes (safe / fastest / walk)
+- Live GPS marker, map follow, turn instructions, remaining km + ETA
+- Off-route detection with automatic recalculation
+- Arrival detection, screen wake lock
+
+---
+
 ## Planned Features
 
 ### Short Term
@@ -705,4 +732,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: June 2026 (v0.3)*
+*Last updated: December 2026 (v0.4)*
