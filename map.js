@@ -1443,6 +1443,8 @@ function routeTogglePanel(show) {
     var panel = document.getElementById('route-panel');
     var btn = document.getElementById('route-toggle-btn');
     if (show === undefined) show = panel.style.display === 'none';
+    // The route planner stays closed while navigating (navShowCard reopens it on stop)
+    if (show && document.body.classList.contains('navigating')) return;
     panel.style.display = show ? 'block' : 'none';
     btn.classList.toggle('active', show);
 
@@ -2591,12 +2593,23 @@ function navSetInstruction(text, dist) {
     var el = document.getElementById('nav-step-dist');
     el.textContent = dist || '';
     el.style.display = dist ? 'block' : 'none';
-    document.getElementById('nav-card').classList.toggle('has-step-dist', !!dist);
+    var card = document.getElementById('nav-card');
+    card.classList.toggle('has-step-dist', !!dist);
+    // Yellow accent (mobile strip) for instructions that need a manoeuvre
+    card.classList.toggle('turn', /izquierda|derecha|vuelta|rotonda|Empuja|Gira|Gire/i.test(text));
 }
 
+// Navigation card on/off. While it is shown the route planner, search bar and header
+// are hidden (body.navigating); turning it off brings the planner back.
 function navShowCard(show) {
-    document.getElementById('route-panel-body').style.display = show ? 'none' : '';
+    document.body.classList.toggle('navigating', !!show);
     document.getElementById('nav-card').style.display = show ? 'block' : 'none';
+    if (show) {
+        routeTogglePanel(false);
+        if (typeof tapSheetClose === 'function') tapSheetClose();
+    } else {
+        routeTogglePanel(true);
+    }
 }
 
 function navDrawRoute(route, type) {

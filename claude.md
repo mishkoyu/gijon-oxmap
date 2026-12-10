@@ -340,7 +340,18 @@ DELETE /api/reimaginacion-variants/{id}/delete-with-token/  Soft delete (anonymo
 
 **State:** `window.navigationState = {active, routeType, destination}`. The drawn route layer is `window.currentRoutePolyline`, and the displayed route is `_routeDisplayed = {route, type}`, set in `routeSwitchDisplay()` and the walk branch of `routeCalculate()`.
 
-**Markup:** `#route-panel-body` (normal panel) and `#nav-card` (navigation card) in `index.html`. The `#nav-start-btn` button lives inside `#route-result`, so it is only visible when a route is shown.
+**Markup:** `#nav-card` is a top-level element, no longer inside `#route-panel`. It holds `#nav-top` (`#nav-step-dist` + `#nav-instruction`) and `#nav-bottom` (`#nav-stats` with `#nav-remaining`/`#nav-eta`, `#nav-status`, `#nav-stop-btn`). The `#nav-start-btn` button lives inside `#route-result`, so it is only visible when a route is shown.
+
+**Layout during navigation (v0.10):**
+- `navShowCard(true)` adds `body.navigating`, which hides `#route-panel`, `#search-bar` and `.map-header`. `routeTogglePanel(true)` is ignored while that class is set, so the planner can't reopen. `navShowCard(false)` (on Detener, or 4 s after "Has llegado") removes the class and reopens the planner with the route.
+- **Mobile (≤ 768 px):**
+  - `#nav-top` is a fixed strip at the top, max 110 px. The instruction is 19 px bold, clamped to 2 lines, with the "En 250 m" distance on the right.
+  - The strip has a 6 px left border: yellow when `#nav-card.turn` (the text mentions izquierda/derecha/vuelta/rotonda/Empuja/Gira, set in `navSetInstruction()`), otherwise grey.
+  - `#nav-bottom` is a fixed 56 px bar: km · min · status · Detener.
+  - `#map-controls` (the round buttons) are hidden during navigation, and the "Norte arriba" toggle moves to 68 px from the bottom.
+  - Both use `env(safe-area-inset-*)`.
+  - Measured at 390×844: the strip is 64 px and the bar 56 px, 14.2% of the screen.
+- **Desktop:** the same card as before, placed top-left where the search bar was. The planner, search and header are hidden.
 
 **Requires HTTPS** for geolocation on phones (works on the Render site and on `localhost`).
 
@@ -391,6 +402,32 @@ DELETE /api/reimaginacion-variants/{id}/delete-with-token/  Soft delete (anonymo
   - Stationary with ±8 m noise for 60 s, with or without reported speed: marker movement 0 m, and the map never rotated.
   - Riding from stationary: the marker moves 1 s after movement starts when speed is reported, and after 5 s (21 m) without speed.
   - Riding a 300 m line with ±8 m noise: mean deviation went from 4.05 m (raw) to 2.14 m (smoothed), and to 0 m for the snapped marker.
+
+### 9b. Map Tap Menu (v0.10)
+
+**Concept:** a single tap on an empty map area opens a bottom sheet (`tap-menu.js`, loaded after `user-reports.js`). It offers, in order:
+1. **🧭 Cómo llegar hasta aquí** (`tapPlanRouteTo`): clears any drawn route and sets `routeToCoords` and the "Hasta" field. The label is the cached address, or "Punto del mapa (lat, lon)". It opens the planner and fills "Desde" with the current location (`getCurrentPosition`, 8 s timeout). Without a location it leaves "Desde" blank and focuses it. It does not calculate.
+2. **📍 ¿Qué hay aquí?** (`tapShowWhat`): one Nominatim `reverse` request per tap (zoom 18, `accept-language=es`, 10 s timeout). The last result is cached in `_tapGeoCache`. Browsers can't set User-Agent, so the Referer (site origin) identifies the app. It shows "street + number, neighbourhood", or "Sin dirección". It also lists items within 40 m from **visible** layers: bike parking, bus stops, schools/education, reports and Reimagina. Each item shows the feature name, else its popup title, else the layer label.
+3. **➕ Añadir dato aquí**: closes the sheet and calls the existing `urShowMenu(latlng, …)` at the tapped point. The same menu and forms as long-press; no duplication.
+
+**Sheet rules:**
+- A blue dot marks the tapped point.
+- It closes with × or a tap on the backdrop.
+- During navigation it only offers "Añadir dato aquí".
+- `navShowCard(true)` closes any open sheet.
+
+**Tap detection (pointer events on the map container + Leaflet `click`):** the sheet does not open when:
+- the press moved more than 10 px (a drag)
+- more than one pointer was down (a pinch)
+- the press lasted over 500 ms
+- a `contextmenu` (long-press/right-click) fired
+- a popup, the report menu or the sheet was open at pointer-down, so a tap that closes a popup only closes it
+- the target is a marker, popup, control or cluster
+- the target is a vector layer that has its own popup or click handler
+
+Vector layers are looked up via `map._targets`. So bike lanes and bus routes open their own popup, while the plain route line still lets the sheet open. Opening waits 300 ms and is cancelled by `dblclick`/`zoomstart`, so double-tap zoom doesn't open it.
+
+**Note:** before this there was no empty-map tap popup. The only one-button "Cómo llegar" popup is the search-result marker's, which is unchanged.
 
 ### 10. Safe Routing Network (Track 2 / Phase B)
 
@@ -522,6 +559,7 @@ gijon-oxmap/
 ├── reimagina-form.js           # Reimagina Gijón form + gallery UI
 ├── reimaginaciones-layer.js    # Reimagina Gijón map layer
 ├── feedback.js                 # App feedback form
+├── tap-menu.js                 # Map tap bottom sheet (Cómo llegar / ¿Qué hay aquí? / Añadir dato)
 ├── scripts/export-network.py   # One-off OSM network export → data/network/ (run by hand)
 ├── [GeoJSON data files]
 │   ├── gijon-bus-routes.geojson (49 routes)
@@ -849,6 +887,10 @@ git clone https://github.com/mishkoyu/oxmap-backend
 - Anchor freeze at navigation start, 2 s stopped rule, unfreeze at max(15 m, 3× accuracy) or > 2 km/h
 - Safe-route steps: pavements borrow the nearest street name, "el camino peatonal" fallback, short steps merged, < 5 m dismounts dropped
 
+**v0.10 - Mobile Navigation Layout + Map Tap Menu (December 2026)**
+- Navigation on mobile: compact top instruction strip + one-row bottom bar (14% of a 390×844 screen); route planner, search and header hidden while navigating
+- Tap on the map: bottom sheet with "Cómo llegar hasta aquí", "¿Qué hay aquí?" (Nominatim reverse + nearby visible items) and "Añadir dato aquí" (reuses the report menu)
+
 ---
 
 ## Planned Features
@@ -872,4 +914,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.9)*
+*Last updated: December 2026 (v0.10)*
