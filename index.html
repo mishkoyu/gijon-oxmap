@@ -871,6 +871,23 @@
             border-radius: 6px;
             cursor: pointer;
         }
+        #nav-heading-toggle {
+            position: absolute;
+            bottom: 30px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1001;
+            padding: 10px 16px;
+            font-size: 15px;
+            font-weight: 800;
+            color: #fff;
+            background: #111827;
+            border: 2px solid #fff;
+            border-radius: 999px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.4);
+            cursor: pointer;
+            white-space: nowrap;
+        }
         .nav-user-dot {
             width: 20px;
             height: 20px;
@@ -2406,9 +2423,12 @@
     </div>
 
     <div id="map"></div>
+    <button id="nav-heading-toggle" style="display:none">🧭 Norte arriba</button>
 
     <!-- Leaflet JS -->
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <!-- Leaflet.Rotate: heading-up map rotation during navigation (pinned; optional — map.js falls back to north-up) -->
+    <script src="https://unpkg.com/leaflet-rotate@0.6.2/dist/leaflet-rotate.js"></script>
     <!-- Leaflet MarkerCluster JS -->
     <script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
     <!-- Turf.js for geospatial calculations (cycle route scoring) -->

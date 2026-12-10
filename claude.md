@@ -344,6 +344,14 @@ DELETE /api/reimaginacion-variants/{id}/delete-with-token/  Soft delete (anonymo
 
 **Requires HTTPS** for geolocation on phones (works on the Render site and on `localhost`).
 
+**Heading-up rotation (v0.5):**
+- Uses **Leaflet.Rotate**, pinned to `leaflet-rotate@0.6.2` (unpkg), loaded right after Leaflet. `map.js` detects it with `MAP_ROTATE_SUPPORTED`. If it is detected, the map is created with `rotate: true`. Every user rotation gesture and control is off (`rotateControl`, `touchRotate`, `touchPitch`, `shiftKeyRotate`, `pitchDrag`, `compassBearing`). `pitchDrag` would otherwise take over right-drag and clash with the right-click report menu. So the map only rotates during navigation.
+- **Fallback:** if the plugin fails to load, it logs a warning, the toggle is hidden and navigation runs north-up.
+- **Heading source** (`navUpdateHeading`): GPS `coords.heading` when speed is above 2 km/h. Otherwise it uses the bearing from the last "anchor" fix once the user is at least 5 m away from it. Anchors older than 15 s are reset, so slow GPS drift while stopped never rotates the map. If neither applies, the last heading is kept. A low-pass filter (α 0.4) moves along the shortest arc to handle 359°→0°. Bearing changes under 3° are ignored. Map bearing = `360 − heading`. There is no compass/DeviceOrientation, by design.
+- **Follow** (`navFollow`): heading-up rotates the map, then places the user 20% of the screen height below the centre. North-up keeps the "midpoint 60 m ahead along the route" centring. A drag or pinch/zoom pauses follow for 10 s, and `navTick` re-centres when the pause ends.
+- **Toggle:** `#nav-heading-toggle` sits at the bottom centre, outside `#map`, so it never rotates. It reads "🧭 Norte arriba" or "🚴 Dirección de marcha". Heading-up is the default on start. Stopping navigation resets the bearing to 0.
+- UI panels (search, layers, legend, nav card) live outside `#map`, and Leaflet controls and markers stay upright, so only the tiles and vectors rotate. The user marker is not rotated.
+
 ---
 
 ## Layer Panel Organization
@@ -709,6 +717,11 @@ git clone https://github.com/mishkoyu/oxmap-backend
 - Off-route detection with automatic recalculation
 - Arrival detection, screen wake lock
 
+**v0.5 - Heading-Up Navigation (December 2026)**
+- Map rotates to the direction of travel during navigation (Leaflet.Rotate 0.6.2)
+- GPS-heading based, smoothed, wraparound-safe, no spinning when stopped
+- "🧭 Norte arriba" / "🚴 Dirección de marcha" toggle, north-up fallback if the plugin is blocked
+
 ---
 
 ## Planned Features
@@ -732,4 +745,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.4)*
+*Last updated: December 2026 (v0.5)*

@@ -1,7 +1,23 @@
 // Initialize map centered on Gijón
-const map = L.map('map', {
+// Leaflet.Rotate (optional): enables heading-up rotation during navigation.
+// All user-facing rotation gestures/controls are disabled — only navigation rotates the map.
+// pitchDrag/shiftKeyRotate are off because they hijack right-drag (used by the report context menu).
+var MAP_ROTATE_SUPPORTED = typeof L.Map.prototype.setBearing === 'function';
+if (!MAP_ROTATE_SUPPORTED) {
+    console.warn('⚠ leaflet-rotate no disponible: la navegación funcionará en modo norte arriba');
+}
+const map = L.map('map', Object.assign({
     zoomControl: false  // Remove default zoom controls
-}).setView([43.5322, -5.6611], 13);
+}, MAP_ROTATE_SUPPORTED ? {
+    rotate: true,
+    bearing: 0,
+    rotateControl: false,
+    touchRotate: false,
+    touchPitch: false,
+    shiftKeyRotate: false,
+    pitchDrag: false,
+    compassBearing: false
+} : {})).setView([43.5322, -5.6611], 13);
 
 // Add OpenStreetMap base layer
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -2319,7 +2335,6 @@ function navOnPosition(pos) {
     var now = Date.now();
     var p = [pos.coords.longitude, pos.coords.latitude];
     var latlng = [p[1], p[0]];
-    var first = !_nav.lastFix;
     _nav.lastFix = { p: p, t: now };
 
     _nav.history.push({ p: p, t: now });
@@ -2334,19 +2349,94 @@ function navOnPosition(pos) {
         _nav.userMarker.setLatLng(latlng);
     }
 
+    navUpdateHeading(pos, p, now);
+
     navEvaluate(now);
     if (!_nav.active) return; // arrived
 
-    // Follow the user, centring slightly ahead along the route
-    if (now >= _nav.followPausedUntil) {
-        var target = latlng;
+    if (now >= _nav.followPausedUntil) navFollow(!_nav.hasCentred);
+}
+
+// ---------- heading-up rotation (GPS heading only, no compass) ----------
+
+function navHeadingUpActive() {
+    return MAP_ROTATE_SUPPORTED && _nav && _nav.active && _nav.headingUp;
+}
+
+// Update the smoothed travel heading (degrees clockwise from north) from a GPS fix.
+// Source 1: coords.heading when moving > 2 km/h. Source 2: bearing from the last
+// heading anchor once we are >= 5 m from it. Otherwise keep the last heading.
+function navUpdateHeading(pos, p, now) {
+    var c = pos.coords, raw = null;
+    var kmh = (typeof c.speed === 'number' && isFinite(c.speed)) ? c.speed * 3.6 : null;
+    if (typeof c.heading === 'number' && isFinite(c.heading) && kmh !== null && kmh > 2) {
+        raw = c.heading;
+    } else if (_nav.headingAnchor) {
+        // Slow GPS drift while stationary can add up to 5 m: only trust movement
+        // that happened recently (walking pace covers 5 m in a few seconds).
+        if (now - _nav.headingAnchor.t > 15000) _nav.headingAnchor = { p: p, t: now };
+        else if (navDist(_nav.headingAnchor.p, p) >= 5) raw = navBearing(_nav.headingAnchor.p, p);
+    }
+    if (!_nav.headingAnchor || raw !== null) _nav.headingAnchor = { p: p, t: now };
+    if (raw === null) return; // keep last valid heading
+
+    if (_nav.heading === null) {
+        _nav.heading = raw;
+    } else {
+        // Low-pass filter along the shortest arc (handles 359° → 0°)
+        _nav.heading = (_nav.heading + 0.4 * navAngleDiff(raw - _nav.heading) + 360) % 360;
+    }
+}
+
+// Rotate the map so the heading points up (or reset to north). Ignores changes < 3°.
+function navApplyBearing(force) {
+    if (!MAP_ROTATE_SUPPORTED) return;
+    var target = 0;
+    if (navHeadingUpActive() && _nav.heading !== null) target = (360 - _nav.heading) % 360;
+    if (!force && Math.abs(navAngleDiff(target - map.getBearing())) < 3) return;
+    map.setBearing(target);
+}
+
+// Follow the user. Heading-up: rotate, then place the user below the screen centre
+// so the road ahead is visible. North-up: centre slightly ahead along the route.
+function navFollow(instant) {
+    if (!_nav || !_nav.lastFix) return;
+    var p = _nav.lastFix.p, latlng = L.latLng(p[1], p[0]);
+    if (instant) {
+        _nav.selfZoom = true;
+        map.setView(latlng, Math.max(map.getZoom(), 17), { animate: false });
+        _nav.selfZoom = false;
+        _nav.hasCentred = true;
+    }
+    var target;
+    if (navHeadingUpActive()) {
+        navApplyBearing(instant);
+        var offsetPx = map.getSize().y * 0.2;
+        target = map.containerPointToLatLng(map.latLngToContainerPoint(latlng).subtract(L.point(0, offsetPx)));
+    } else {
+        target = latlng;
         if (_nav.snap && _nav.snap.dist <= NAV_OFF_ROUTE_M) {
             var ahead = navPointAt(_nav.geo, _nav.snap.along + 60);
-            target = [(p[1] + ahead[1]) / 2, (p[0] + ahead[0]) / 2];
+            target = L.latLng((p[1] + ahead[1]) / 2, (p[0] + ahead[0]) / 2);
         }
-        if (first) map.setView(target, Math.max(map.getZoom(), 17));
-        else map.panTo(target, { animate: true, duration: 0.5 });
     }
+    map.panTo(target, { animate: !instant, duration: 0.5 });
+}
+
+function navUpdateHeadingToggle() {
+    var btn = document.getElementById('nav-heading-toggle');
+    var show = MAP_ROTATE_SUPPORTED && _nav && _nav.active;
+    btn.style.display = show ? 'block' : 'none';
+    if (show) btn.textContent = _nav.headingUp ? '🧭 Norte arriba' : '🚴 Dirección de marcha';
+}
+
+function navToggleHeadingMode() {
+    if (!_nav || !_nav.active) return;
+    _nav.headingUp = !_nav.headingUp;
+    navUpdateHeadingToggle();
+    _nav.followPausedUntil = 0; // resume following straight away
+    if (!_nav.headingUp) navApplyBearing(true); // reset to north
+    navFollow(false);
 }
 
 function navEvaluate(now) {
@@ -2409,6 +2499,10 @@ function navTick() {
         return;
     }
     navEvaluate(now); // re-checks off-route timer even when no new fix arrives
+    if (_nav.active && _nav.followPausedUntil && now >= _nav.followPausedUntil) {
+        _nav.followPausedUntil = 0; // pause over: re-centre even if no new fix arrives
+        navFollow(false);
+    }
 }
 
 function navRecalculate() {
@@ -2509,6 +2603,7 @@ function navBegin() {
         lastFix: null, snap: null, history: [],
         offSince: null, lastRecalcAt: 0, recalculating: false, statusHoldUntil: 0,
         followPausedUntil: 0,
+        headingUp: true, heading: null, headingAnchor: null, hasCentred: false, selfZoom: false,
         userMarker: null, doneLine: null, wakeLock: null,
         watchId: null, tickId: null
     };
@@ -2521,8 +2616,12 @@ function navBegin() {
     document.getElementById('nav-eta').textContent = Math.round(_nav.geo.total / 1000 / NAV_DEFAULT_KMH * 60);
     navSetStatus('Iniciando GPS…', false);
 
-    _nav.dragHandler = function () { if (_nav) _nav.followPausedUntil = Date.now() + 10000; };
-    map.on('dragstart', _nav.dragHandler);
+    // Manual drag or pinch/zoom pauses follow for 10 s (our own setView zoom is ignored)
+    _nav.dragHandler = function () {
+        if (_nav && _nav.active && !_nav.selfZoom) _nav.followPausedUntil = Date.now() + 10000;
+    };
+    map.on('dragstart zoomstart', _nav.dragHandler);
+    navUpdateHeadingToggle();
 
     _nav.watchId = navigator.geolocation.watchPosition(navOnPosition, function (err) {
         if (!_nav || !_nav.active) return;
@@ -2547,7 +2646,9 @@ function navStop(opts) {
     if (ns.wakeLock) { ns.wakeLock.release().catch(function () {}); ns.wakeLock = null; }
     if (ns.userMarker) map.removeLayer(ns.userMarker);
     if (ns.doneLine) map.removeLayer(ns.doneLine);
-    map.off('dragstart', ns.dragHandler);
+    map.off('dragstart zoomstart', ns.dragHandler);
+    if (MAP_ROTATE_SUPPORTED) map.setBearing(0); // back to normal north-up map
+    navUpdateHeadingToggle();
     window.navigationState = { active: false, routeType: ns.routeType, destination: ns.destination.slice() };
     if (!(opts && opts.keepCard)) navShowCard(false);
     console.log('■ Navigation stopped');
@@ -2555,6 +2656,7 @@ function navStop(opts) {
 
 (function () {
     document.getElementById('nav-start-btn').addEventListener('click', navStart);
+    document.getElementById('nav-heading-toggle').addEventListener('click', navToggleHeadingMode);
     document.getElementById('nav-stop-btn').addEventListener('click', function () {
         clearTimeout(_navRestoreTimer);
         if (_nav && _nav.active) navStop();
