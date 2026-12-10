@@ -1,3 +1,9 @@
+// Safe routing — "dismount" transfer edges between bike lanes and the street/footway
+// network (Track 2 / Phase C). All three are tunable.
+var TRANSFER_MAX_DISTANCE_M = 25;  // max straight-line length of a transfer edge (metres)
+var TRANSFER_WEIGHT = 4;           // cost multiplier per metre walked with the bike
+var TRANSFER_PENALTY_M = 100;      // fixed cost per dismount, in metre-equivalents (added in the pathfinder)
+
 // Initialize map centered on Gijón
 // Leaflet.Rotate (optional): enables heading-up rotation during navigation.
 // All user-facing rotation gestures/controls are disabled — only navigation rotates the map.
@@ -1875,7 +1881,10 @@ function safeRoutingFindPath(startNodeId, endNodeId) {
             return Math.sqrt(dx * dx + dy * dy) * 111;
         },
         distance: function (fromNode, toNode, link) {
-            return link.data.weight * link.data.distance;
+            var cost = link.data.weight * link.data.distance;
+            // Each dismount has a fixed price, so the router doesn't hop across roads to save a few metres
+            if (link.data.type === 'dismount') cost += TRANSFER_PENALTY_M;
+            return cost;
         }
     });
 
@@ -1894,7 +1903,7 @@ function safeRoutingPathToCoords(nodePath) {
 
 function safeRoutingScorePath(nodePath) {
     var graph = window.safeRoutingGraph;
-    if (!graph) return { safePercent: 0, bikeDist: 0, totalDist: 0, safeSegments: [], unsafeSegments: [] };
+    if (!graph) return { safePercent: 0, bikeDist: 0, totalDist: 0, safeSegments: [], unsafeSegments: [], dismountSegments: [], transferCount: 0 };
 
     var bikeDist = 0;
     var totalDist = 0;
@@ -1902,6 +1911,7 @@ function safeRoutingScorePath(nodePath) {
     var unsafeSegments = [];
     var curSafe = [];
     var curUnsafe = [];
+    var dismountSegments = []; // [{index, from: [lon, lat], to: [lon, lat], distance}] — walk the bike
 
     for (var i = 0; i < nodePath.length - 1; i++) {
         var fromId = nodePath[i].id;
@@ -1923,6 +1933,11 @@ function safeRoutingScorePath(nodePath) {
         var fromCoord = fromData ? [fromData.lon, fromData.lat] : null;
         var toCoord = toData ? [toData.lon, toData.lat] : null;
 
+        // Dismount transfers are recorded, and count as NOT protected below
+        if (edgeType === 'dismount') {
+            dismountSegments.push({ index: i, from: fromCoord, to: toCoord, distance: Math.round(edgeDist) });
+        }
+
         if (edgeType === 'bike') {
             bikeDist += edgeDist;
             if (curUnsafe.length > 0) { unsafeSegments.push(curUnsafe); curUnsafe = []; }
@@ -1942,7 +1957,9 @@ function safeRoutingScorePath(nodePath) {
         bikeDist: Math.round(bikeDist),
         totalDist: Math.round(totalDist),
         safeSegments: safeSegments,
-        unsafeSegments: unsafeSegments
+        unsafeSegments: unsafeSegments,
+        dismountSegments: dismountSegments,
+        transferCount: dismountSegments.length
     };
 }
 
@@ -1994,7 +2011,8 @@ function calculateSafeRoute(fromLat, fromLon, toLat, toLon) {
     var distKm = calculateRouteDistance(coords);
     var durMin = Math.round((distKm / 15) * 60);
 
-    console.log('✓ Route: ' + distKm.toFixed(1) + ' km, ' + score.safePercent + '% safe');
+    console.log('✓ Route: ' + distKm.toFixed(1) + ' km, ' + score.safePercent + '% safe'
+        + (score.transferCount ? ', ' + score.transferCount + ' dismount(s)' : ''));
 
     return {
         coordinates: coords,
@@ -2004,7 +2022,9 @@ function calculateSafeRoute(fromLat, fromLon, toLat, toLon) {
         distKm: distKm,
         durMin: durMin,
         distance: distKm,
-        duration: durMin
+        duration: durMin,
+        transferCount: score.transferCount,
+        dismountSegments: score.dismountSegments
     };
 }
 
@@ -2819,7 +2839,7 @@ function safeRoutingBuildGraph(layers) {
 // Connectivity diagnostic: connected components (BFS, ignoring edge direction)
 // ----------------------------------------------------------------------------
 
-function safeRoutingComputeComponents(graph) {
+function safeRoutingComputeComponents(graph, quiet) {
     var componentOf = {};
     var components = [];
 
@@ -2857,6 +2877,7 @@ function safeRoutingComputeComponents(graph) {
         componentOf: componentOf   // nodeId → component index
     };
 
+    if (quiet) return result;
     console.log('Graph components: ' + result.count);
     console.log('Largest component: ' + largest.size + ' nodes (' + result.largestPercent + '% of total)');
     console.log('Smallest 5 components: ' + result.smallest.map(function (c) {
@@ -2866,6 +2887,136 @@ function safeRoutingComputeComponents(graph) {
         console.warn('⚠ Largest component below 95% — inspect window.safeRoutingComponents.components for gap locations');
     }
     return result;
+}
+
+// ----------------------------------------------------------------------------
+// Phase C: "dismount" transfer edges between bike lanes and streets/footways
+// ----------------------------------------------------------------------------
+// The government bike-lane geometry almost never shares vertices with OSM, so
+// each bike-lane node is linked to its nearest street/footway nodes within
+// TRANSFER_MAX_DISTANCE_M. Constants are at the top of this file.
+
+var TRANSFER_MAX_CANDIDATES = 2;   // nearest candidates kept per bike node
+var TRANSFER_GRID_CELL_M = 50;     // spatial index cell size
+
+function safeRoutingAddTransfers(graph) {
+    var BIKE = 1, PEDESTRIAN = 2, RESIDENTIAL = 4;
+    var bits = { bike: BIKE, pedestrian: PEDESTRIAN, residential: RESIDENTIAL };
+
+    // Which edge types touch each node (snapshot before any transfer is added)
+    var flags = {};
+    graph.forEachLink(function (link) {
+        var b = bits[link.data && link.data.type] || 0;
+        flags[link.fromId] = (flags[link.fromId] || 0) | b;
+        flags[link.toId] = (flags[link.toId] || 0) | b;
+    });
+
+    // Local planar projection (metres) around Gijón
+    var LAT0 = 43.53;
+    var M_PER_DEG_LAT = 111320;
+    var M_PER_DEG_LON = 111320 * Math.cos(LAT0 * Math.PI / 180);
+    function distM(a, b) {
+        var dx = (a.lon - b.lon) * M_PER_DEG_LON;
+        var dy = (a.lat - b.lat) * M_PER_DEG_LAT;
+        return Math.sqrt(dx * dx + dy * dy);
+    }
+    function cellOf(d) {
+        return [Math.floor(d.lon * M_PER_DEG_LON / TRANSFER_GRID_CELL_M),
+                Math.floor(d.lat * M_PER_DEG_LAT / TRANSFER_GRID_CELL_M)];
+    }
+
+    // Spatial grid of street/footway nodes
+    var grid = {};
+    var bikeNodes = [];
+    graph.forEachNode(function (node) {
+        var f = flags[node.id] || 0;
+        if (!node.data) return;
+        if (f & BIKE) bikeNodes.push(node);
+        if (f & (PEDESTRIAN | RESIDENTIAL)) {
+            var c = cellOf(node.data);
+            var key = c[0] + ':' + c[1];
+            (grid[key] || (grid[key] = [])).push(node);
+        }
+    });
+
+    // True if a and b are already joined by a path of 2 edges or fewer
+    function withinTwoHops(aId, bId) {
+        var near = false;
+        graph.forEachLinkedNode(aId, function (n1) {
+            if (near) return true;
+            if (n1.id === bId) { near = true; return true; }
+            graph.forEachLinkedNode(n1.id, function (n2) {
+                if (n2.id === bId) { near = true; return true; }
+            });
+            if (near) return true;
+        });
+        return near;
+    }
+
+    var transfers = [];
+    var toStreet = 0, toFootway = 0, bikeWithout = 0;
+
+    bikeNodes.forEach(function (bn) {
+        var c = cellOf(bn.data);
+        var candidates = [];
+        for (var dx = -1; dx <= 1; dx++) {
+            for (var dy = -1; dy <= 1; dy++) {
+                var cell = grid[(c[0] + dx) + ':' + (c[1] + dy)];
+                if (!cell) continue;
+                for (var k = 0; k < cell.length; k++) {
+                    var sn = cell[k];
+                    if (sn.id === bn.id) continue;
+                    var d = distM(bn.data, sn.data);
+                    if (d <= TRANSFER_MAX_DISTANCE_M) candidates.push({ node: sn, dist: d });
+                }
+            }
+        }
+        candidates.sort(function (a, b) { return a.dist - b.dist; });
+
+        var added = 0;
+        for (var i = 0; i < candidates.length && added < TRANSFER_MAX_CANDIDATES; i++) {
+            var cand = candidates[i];
+            // Skip if already connected (directly or via one intermediate node,
+            // including transfers added earlier in this loop)
+            if (withinTwoHops(bn.id, cand.node.id)) continue;
+
+            var kind = (flags[cand.node.id] & RESIDENTIAL) ? 'street' : 'footway';
+            var edgeData = {
+                weight: TRANSFER_WEIGHT,
+                distance: cand.dist,
+                type: 'dismount',
+                lanes: null,
+                highway: null,
+                transfer: kind
+            };
+            graph.addLink(bn.id, cand.node.id, edgeData);
+            graph.addLink(cand.node.id, bn.id, edgeData);
+
+            transfers.push({
+                fromId: bn.id,
+                toId: cand.node.id,
+                from: [bn.data.lat, bn.data.lon],
+                to: [cand.node.data.lat, cand.node.data.lon],
+                distance: +cand.dist.toFixed(1),
+                kind: kind
+            });
+            if (kind === 'street') toStreet++; else toFootway++;
+            added++;
+        }
+        if (!added) bikeWithout++;
+    });
+
+    console.log('Transfer edges added: ' + transfers.length
+        + ' (bike→street: ' + toStreet + ', bike→footway: ' + toFootway + ')');
+    console.log('Bike nodes with no transfer: ' + bikeWithout + ' of ' + bikeNodes.length);
+
+    return {
+        transfers: transfers,
+        toStreet: toStreet,
+        toFootway: toFootway,
+        bikeNodes: bikeNodes.length,
+        bikeNodesWithoutTransfer: bikeWithout
+    };
 }
 
 // ----------------------------------------------------------------------------
@@ -2907,7 +3058,23 @@ function initSafeRouting() {
                 console.log('✓ Safe routing graph stored on window — '
                     + result.graph.getNodesCount() + ' nodes, '
                     + result.graph.getLinksCount() + ' edges');
-                window.safeRoutingComponents = safeRoutingComputeComponents(result.graph);
+                var before = safeRoutingComputeComponents(result.graph, true);
+                var tr = safeRoutingAddTransfers(result.graph);
+                window.safeRoutingTransfers = tr.transfers;
+                var after = safeRoutingComputeComponents(result.graph, true);
+                console.log('Graph components: ' + after.count + ' (was ' + before.count + ')');
+                console.log('Largest component: ' + after.largest.size + ' nodes ('
+                    + after.largestPercent + '%) (was ' + before.largestPercent + '%)');
+                if (after.largestPercent < 99) {
+                    console.log('Remaining small components (largest first): ' + after.components.slice(1, 11).map(function (c) {
+                        return c.size + ' nodes @ ' + c.sample[0] + ',' + c.sample[1];
+                    }).join(' | ') + (after.count > 11 ? ' … see window.safeRoutingComponents.components' : ''));
+                }
+                if (after.largestPercent < 95) {
+                    console.warn('⚠ Largest component below 95% — inspect window.safeRoutingComponents.components for gap locations');
+                }
+                window.safeRoutingComponents = after;
+                window.safeRoutingComponentsBeforeTransfers = { count: before.count, largestPercent: before.largestPercent };
             }
         } catch (err) {
             console.error('✗ Graph building failed:', err);

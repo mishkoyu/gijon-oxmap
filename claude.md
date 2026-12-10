@@ -376,7 +376,42 @@ DELETE /api/reimaginacion-variants/{id}/delete-with-token/  Soft delete (anonymo
 
 **Connectivity diagnostic:** `safeRoutingComputeComponents()` runs after the build (BFS, ignoring direction). It logs the component count, the largest component's share, and the 5 smallest components with a sample lat/lon. The result is on `window.safeRoutingComponents` (`components` sorted largest first with `sample: [lat, lon]`, and `componentOf[nodeId]`).
 
-**Status (Dec 2026 export):** 86,629 nodes, 185,949 edges, 131 components, largest **97.1%**. The government bike-lane geometry rarely shares vertices with OSM. Only 157 of 3,600 bike-edge nodes touch a street/footway node, and about 23% of bike nodes sit outside the main component (15 components contain bike edges). Transfer edges between the bike lanes and the street network are the planned Phase C fix.
+**Status before Phase C (Dec 2026 export):** 86,629 nodes, 185,949 edges, 131 components, largest 97.1%. The government bike-lane geometry rarely shares vertices with OSM. Only 157 of 3,600 bike-edge nodes touched a street/footway node, and about 23% of bike nodes sat outside the main component.
+
+### 11. Dismount Transfer Edges (Track 2 / Phase C)
+
+**Concept:** Short "dismount" edges link bike-lane nodes to nearby street/footway nodes, so a safe route can walk the bike across a road to reach a lane instead of cycling a long detour. Built in `safeRoutingAddTransfers(graph)` (`map.js`, section "Phase C"), called in `initSafeRouting()` right after `safeRoutingBuildGraph()`.
+
+**Constants (top of `map.js`, all tunable):**
+- `TRANSFER_MAX_DISTANCE_M = 25`: search radius, and the max length of a transfer
+- `TRANSFER_WEIGHT = 4`: cost per metre walked with the bike
+- `TRANSFER_PENALTY_M = 100`: fixed cost per dismount, added in the A* `distance` function (`safeRoutingFindPath`), so the router doesn't cross roads just to save a few metres
+- Next to the function: `TRANSFER_MAX_CANDIDATES = 2` (nearest candidates per bike node) and `TRANSFER_GRID_CELL_M = 50` (spatial grid cell)
+
+**How it works:**
+- Each node is classed by the edge types touching it, as a snapshot before any transfer is added. Street/footway nodes go into a 50 m grid. Each bike node checks the 3×3 cells around it, so no all-pairs comparison is needed.
+- Candidates within 25 m are sorted by distance, and up to 2 are kept. A candidate is skipped if it is already within 2 edges of the bike node, transfers added earlier in the loop included.
+- Each transfer is a bidirectional link `{type: 'dismount', weight: 4, distance: <real metres>, transfer: 'street'|'footway'}`. The `street` kind means the candidate touches a residential-layer edge.
+- Bike, pedestrian and residential weights are unchanged.
+
+**Route result:** `safeRoutingScorePath()` records `dismountSegments` (`[{index, from, to, distance}]`) and `transferCount`, and `calculateSafeRoute()` copies both onto the route object. Dismount segments count as **not protected** in the safe %, using the same formula as before. There is no UI for them yet. A "Empuja la bici" label is a later step.
+
+**Diagnostics (console):** "Transfer edges added: N (bike→street: X, bike→footway: Y)", "Bike nodes with no transfer: Z of W", and components/largest % with the "was" values. If the largest is below 99%, the 10 biggest leftover components are listed with locations. Globals:
+- `window.safeRoutingTransfers`: `[{fromId, toId, from: [lat, lon], to: [lat, lon], distance, kind}]`
+- `window.safeRoutingComponents`: after transfers
+- `window.safeRoutingComponentsBeforeTransfers`: `{count, largestPercent}`
+
+**Status (Dec 2026 export):**
+- 4,007 transfers (bike→street 741, bike→footway 3,266), all 25 m or shorter
+- 1,095 of 3,600 bike nodes got no transfer, mostly because they were already within 2 edges of a candidate or had nothing within 25 m
+- 112 components (was 131); largest **98.4%** (was 97.1%), so the 99% target is not reached yet
+- The biggest leftovers are 93 nodes @ 43.48712,-5.72678 · 82 @ 43.47368,-5.60084 · 75 @ 43.53396,-5.68457 · 60 @ 43.51532,-5.68733 · 57 @ 43.57242,-5.73093 · 52 @ 43.471,-5.7101 · 50 @ 43.50734,-5.59281 · 37 @ 43.53381,-5.6806
+
+**Effect on routes:**
+- Example: from Camín de La Fombica onto the Carril bici de La Calzada, the route was 7.7 km at 52% safe. It is now 0.35 km at 96% safe, with one 16 m dismount.
+- Across 141 tests from a street to a point 300–700 m along a lane, the median went from 0.65 km to 0.35 km. 18 more lanes became reachable that had no route at all before.
+- Short urban routes such as Emilio Tuya→Carlos III and Ventura Álvarez Sala→Melquíades Álvarez are unchanged.
+- Longer routes often change: in 34 of 40 random pairs the safe % rose, by 30 points on average. Some got up to ~2 km longer, because bike weight 1 against residential 3 now reaches the lanes.
 
 ---
 
@@ -755,6 +790,11 @@ git clone https://github.com/mishkoyu/oxmap-backend
 - One graph for bike lanes + streets + footways, snapped to a 5-decimal grid
 - Connectivity diagnostic (`window.safeRoutingComponents`): largest component 97.1%
 
+**v0.7 - Dismount Transfer Edges (December 2026)**
+- Bike lanes linked to streets/footways with ≤25 m "dismount" edges (weight 4 + 100 m-equivalent penalty)
+- Route objects carry `transferCount` / `dismountSegments` (dismounts count as not protected)
+- Largest component 98.4% (was 97.1%), 112 components (was 131)
+
 ---
 
 ## Planned Features
@@ -778,4 +818,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.6)*
+*Last updated: December 2026 (v0.7)*
