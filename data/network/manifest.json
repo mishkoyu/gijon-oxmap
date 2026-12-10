@@ -1,0 +1,34 @@
+{
+  "exported_at": "2026-12-10T13:20:25Z",
+  "source": "OpenStreetMap via Overpass API (https://overpass-api.de/api/interpreter)",
+  "license": "© OpenStreetMap contributors, ODbL",
+  "bbox": {
+    "south": 43.47,
+    "west": -5.73,
+    "north": 43.58,
+    "east": -5.58
+  },
+  "files": {
+    "streets.geojson": {
+      "features": 8093,
+      "highway": [
+        "residential",
+        "tertiary",
+        "unclassified",
+        "living_street",
+        "pedestrian",
+        "service"
+      ],
+      "tiled": false
+    },
+    "footways.geojson": {
+      "features": 8030,
+      "highway": [
+        "footway",
+        "path",
+        "cycleway"
+      ],
+      "tiled": false
+    }
+  }
+}

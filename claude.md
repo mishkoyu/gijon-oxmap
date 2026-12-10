@@ -36,7 +36,7 @@ A web-based interactive mapping platform for sustainable transport advocacy in G
 - **Deployed on:** Render (web service, auto-deploys from GitHub)
 
 ### Data Sources
-- **OpenStreetMap Overpass API** - Bus routes and stops
+- **OpenStreetMap Overpass API** - Bus routes and stops; street/footway network for safe routing (exported offline to `data/network/` by `scripts/export-network.py`, never queried at page load)
 - **Gijón Government APIs** - Air quality data, cycling infrastructure
 - **IQAir API** - Comparative air quality data
 - **Manual GeoJSON files** - Curated datasets for schools, parking
@@ -352,6 +352,32 @@ DELETE /api/reimaginacion-variants/{id}/delete-with-token/  Soft delete (anonymo
 - **Toggle:** `#nav-heading-toggle` sits at the bottom centre, outside `#map`, so it never rotates. It reads "🧭 Norte arriba" or "🚴 Dirección de marcha". Heading-up is the default on start. Stopping navigation resets the bearing to 0.
 - UI panels (search, layers, legend, nav card) live outside `#map`, and Leaflet controls and markers stay upright, so only the tiles and vectors rotate. The user marker is not rotated.
 
+### 10. Safe Routing Network (Track 2 / Phase B)
+
+**Concept:** The safe bike route ("🚴 Segura") runs A* (ngraph.path) over one connected graph. The graph merges the government bike infrastructure, OSM streets and OSM footways. The GraphHopper "⚡ Rápida" route does not use this graph.
+
+**Static network data (no Overpass at page load):**
+- `scripts/export-network.py` queries Overpass once for the Gijón bbox (43.47–43.58, -5.73 to -5.58). It retries 3× with backoff, and falls back to 4 tiles merged by way id. It writes:
+  - `data/network/streets.geojson`: highway=residential, tertiary, unclassified, living_street, pedestrian, service
+  - `data/network/footways.geojson`: highway=footway, path, cycleway
+  - `data/network/manifest.json`: export date, feature counts, bbox
+- Properties kept: `osm_id, highway, name, oneway, lanes, maxspeed, access, bicycle` (null when missing).
+- On failure it exits with an error and leaves the existing files untouched. It uses the standard library only.
+- **Run by hand** from the repo root (`python scripts/export-network.py`) and commit the output. There is no scheduled job. The first export (Dec 2026) has 8,093 street ways and 8,030 footway ways, about 6 MB uncompressed.
+
+**Loading (`map.js`, section "SAFE ROUTING — Phase 1/2"):** `safeRoutingLoadResidential()` loads streets, `safeRoutingLoadPedestrian()` loads footways, and `safeRoutingLoadManifest()` logs the export date and counts. Bike infrastructure still comes from `routeLoadBikeInfra()` (`data/cycling-lanes.geojson`, `red-de-sendas-ciclables`, `red-de-ciclocarriles`).
+
+**Graph (`safeRoutingBuildGraph(layers)`):**
+- One call, with layers `[{features, type, weight}]`: bike 1, pedestrian 2 (footways), residential 3 (streets).
+- Every vertex is snapped to a shared 5-decimal grid (~1 m) via `safeRoutingNodeKey()`, so lines meeting at a junction share a node. Node coordinates are the snapped values.
+- One-way handling is unchanged (`oneway=yes/-1`). Note that A* runs with `oriented: false`, so one-way is not enforced during pathfinding.
+- ngraph keeps one link per `from→to`. When layers share a segment, the layer added **last** wins. The order is bike → footways → streets, the same as the old bike → residential order.
+- OSM `highway=cycleway` is in footways, so it is typed `pedestrian` and not counted as protected in the safety score.
+
+**Connectivity diagnostic:** `safeRoutingComputeComponents()` runs after the build (BFS, ignoring direction). It logs the component count, the largest component's share, and the 5 smallest components with a sample lat/lon. The result is on `window.safeRoutingComponents` (`components` sorted largest first with `sample: [lat, lon]`, and `componentOf[nodeId]`).
+
+**Status (Dec 2026 export):** 86,629 nodes, 185,949 edges, 131 components, largest **97.1%**. The government bike-lane geometry rarely shares vertices with OSM. Only 157 of 3,600 bike-edge nodes touch a street/footway node, and about 23% of bike nodes sit outside the main component (15 components contain bike edges). Transfer edges between the bike lanes and the street network are the planned Phase C fix.
+
 ---
 
 ## Layer Panel Organization
@@ -420,6 +446,7 @@ gijon-oxmap/
 ├── reimagina-form.js           # Reimagina Gijón form + gallery UI
 ├── reimaginaciones-layer.js    # Reimagina Gijón map layer
 ├── feedback.js                 # App feedback form
+├── scripts/export-network.py   # One-off OSM network export → data/network/ (run by hand)
 ├── [GeoJSON data files]
 │   ├── gijon-bus-routes.geojson (49 routes)
 │   ├── bus-stops.geojson (529 stops)
@@ -427,7 +454,8 @@ gijon-oxmap/
 │   ├── red-de-ciclocarriles.geojson (13 lanes)
 │   ├── aparcamientos-para-bicicletas.geojson (189 spots)
 │   ├── eei_data.json (16 preschools)
-│   └── institutos.json (12 high schools)
+│   ├── institutos.json (12 high schools)
+│   └── data/network/ (streets.geojson, footways.geojson, manifest.json — generated)
 └── README.md
 ```
 
@@ -722,6 +750,11 @@ git clone https://github.com/mishkoyu/oxmap-backend
 - GPS-heading based, smoothed, wraparound-safe, no spinning when stopped
 - "🧭 Norte arriba" / "🚴 Dirección de marcha" toggle, north-up fallback if the plugin is blocked
 
+**v0.6 - Static Network + Unified Routing Graph (December 2026)**
+- `scripts/export-network.py`: OSM streets/footways exported to `data/network/` (no Overpass at page load)
+- One graph for bike lanes + streets + footways, snapped to a 5-decimal grid
+- Connectivity diagnostic (`window.safeRoutingComponents`): largest component 97.1%
+
 ---
 
 ## Planned Features
@@ -745,4 +778,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.5)*
+*Last updated: December 2026 (v0.6)*

@@ -2669,64 +2669,73 @@ function navStop(opts) {
 // ============================================================================
 
 var safeRoutingResidential = null;
+var safeRoutingPedestrian = null;
+var safeRoutingManifest = null;
 
-function safeRoutingLoadResidential() {
-    if (safeRoutingResidential) return Promise.resolve(safeRoutingResidential);
-
-    var query = '[out:json][timeout:15][bbox:43.47,-5.73,43.58,-5.58];'
-        + '(way["highway"="residential"];way["highway"="tertiary"];way["highway"="unclassified"];way["highway"="living_street"];way["highway"="pedestrian"];);'
-        + 'out geom;';
-
-    var url = 'https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(query);
-
-    return fetch(url)
-        .then(function (r) { return r.json(); })
-        .then(function (data) {
-            safeRoutingResidential = [];
-            if (!data.elements) return safeRoutingResidential;
-
-            data.elements.forEach(function (el) {
-                if (el.type !== 'way' || !el.geometry || el.geometry.length < 2) return;
-
-                var coords = el.geometry.map(function (node) {
-                    return [node.lon, node.lat];
-                });
-
-                safeRoutingResidential.push({
-                    type: 'Feature',
-                    properties: {
-                        osm_id: el.id,
-                        highway: el.tags ? el.tags.highway : 'residential',
-                        name: el.tags ? (el.tags.name || '') : '',
-                        oneway: el.tags ? (el.tags.oneway || '') : '',
-                        lanes: el.tags ? (el.tags.lanes || null) : null
-                    },
-                    geometry: {
-                        type: 'LineString',
-                        coordinates: coords
-                    }
-                });
-            });
-
-            console.log('✓ Residential streets loaded: ' + safeRoutingResidential.length + ' ways');
-            return safeRoutingResidential;
+// Street + footway network is exported once from OpenStreetMap to static files
+// by scripts/export-network.py (no Overpass calls at page load).
+function safeRoutingLoadManifest() {
+    if (safeRoutingManifest) return Promise.resolve(safeRoutingManifest);
+    return fetch('data/network/manifest.json')
+        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function (m) {
+            safeRoutingManifest = m;
+            var parts = Object.keys(m.files || {}).map(function (f) { return f + ' ' + m.files[f].features; });
+            console.log('✓ Network manifest: exported ' + m.exported_at + ' — ' + parts.join(', '));
+            return m;
         })
         .catch(function (err) {
-            console.warn('⚠ Overpass API failed, residential streets unavailable:', err.message);
-            safeRoutingResidential = [];
-            return safeRoutingResidential;
+            console.warn('⚠ Network manifest unavailable:', err.message);
+            return null;
         });
 }
 
-// ----------------------------------------------------------------------------
-// Phase 2: Graph building
-// ----------------------------------------------------------------------------
-
-function safeRoutingNodeKey(lon, lat) {
-    return lon.toFixed(6) + ',' + lat.toFixed(6);
+function safeRoutingLoadNetworkFile(file, label) {
+    return fetch('data/network/' + file)
+        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function (fc) {
+            var features = (fc && fc.features ? fc.features : []).filter(function (f) {
+                return f.geometry && f.geometry.type === 'LineString' && f.geometry.coordinates.length >= 2;
+            });
+            console.log('✓ ' + label + ' loaded: ' + features.length + ' ways');
+            return features;
+        })
+        .catch(function (err) {
+            console.warn('⚠ ' + label + ' unavailable (data/network/' + file + '):', err.message);
+            return [];
+        });
 }
 
-function safeRoutingBuildGraph(bikeFeatures, residentialFeatures) {
+function safeRoutingLoadResidential() {
+    if (safeRoutingResidential) return Promise.resolve(safeRoutingResidential);
+    return safeRoutingLoadNetworkFile('streets.geojson', 'Residential streets').then(function (f) {
+        safeRoutingResidential = f;
+        return f;
+    });
+}
+
+function safeRoutingLoadPedestrian() {
+    if (safeRoutingPedestrian) return Promise.resolve(safeRoutingPedestrian);
+    return safeRoutingLoadNetworkFile('footways.geojson', 'Footways').then(function (f) {
+        safeRoutingPedestrian = f;
+        return f;
+    });
+}
+
+// ----------------------------------------------------------------------------
+// Phase 2: Graph building — one unified network
+// ----------------------------------------------------------------------------
+
+// Shared snapping grid: 5 decimal places (~1 m). Every vertex of every layer
+// goes through this key, so lines that meet at a junction share a node.
+var SAFE_ROUTING_SNAP_DECIMALS = 5;
+
+function safeRoutingNodeKey(lon, lat) {
+    return lon.toFixed(SAFE_ROUTING_SNAP_DECIMALS) + ',' + lat.toFixed(SAFE_ROUTING_SNAP_DECIMALS);
+}
+
+// layers: [{ features, type, weight }, ...] — all merged into one graph.
+function safeRoutingBuildGraph(layers) {
     console.log('Building safe routing graph...');
 
     var nodeMap = {};
@@ -2735,9 +2744,14 @@ function safeRoutingBuildGraph(bikeFeatures, residentialFeatures) {
     function addNode(lon, lat) {
         var key = safeRoutingNodeKey(lon, lat);
         if (!nodeMap[key]) {
-            nodeMap[key] = { id: nodeCount++, lat: lat, lon: lon };
+            // Store the snapped coordinate so every feature uses the same point
+            nodeMap[key] = {
+                id: nodeCount++,
+                lat: +lat.toFixed(SAFE_ROUTING_SNAP_DECIMALS),
+                lon: +lon.toFixed(SAFE_ROUTING_SNAP_DECIMALS)
+            };
         }
-        return nodeMap[key].id;
+        return nodeMap[key];
     }
 
     // ngraph.graph UMD exposes as window.createGraph
@@ -2771,36 +2785,87 @@ function safeRoutingBuildGraph(bikeFeatures, residentialFeatures) {
 
             lineStrings.forEach(function (coords) {
                 for (var i = 0; i < coords.length - 1; i++) {
-                    var fromLon = coords[i][0], fromLat = coords[i][1];
-                    var toLon = coords[i + 1][0], toLat = coords[i + 1][1];
+                    var from = addNode(coords[i][0], coords[i][1]);
+                    var to = addNode(coords[i + 1][0], coords[i + 1][1]);
 
-                    var fromId = addNode(fromLon, fromLat);
-                    var toId = addNode(toLon, toLat);
+                    if (from.id === to.id) continue;
 
-                    if (fromId === toId) continue;
-
-                    var dx = toLon - fromLon;
-                    var dy = toLat - fromLat;
+                    var dx = to.lon - from.lon;
+                    var dy = to.lat - from.lat;
                     var dist = Math.sqrt(dx * dx + dy * dy) * 111320;
 
                     var edgeData = { weight: weight, distance: dist, type: edgeType, lanes: lanes, highway: highway };
 
-                    if (!graph.getNode(fromId)) graph.addNode(fromId, { lat: fromLat, lon: fromLon });
-                    if (!graph.getNode(toId)) graph.addNode(toId, { lat: toLat, lon: toLon });
+                    if (!graph.getNode(from.id)) graph.addNode(from.id, { lat: from.lat, lon: from.lon });
+                    if (!graph.getNode(to.id)) graph.addNode(to.id, { lat: to.lat, lon: to.lon });
 
-                    if (!isOwReverse) graph.addLink(fromId, toId, edgeData);
-                    if (!isOwForward) graph.addLink(toId, fromId, edgeData);
+                    if (!isOwReverse) graph.addLink(from.id, to.id, edgeData);
+                    if (!isOwForward) graph.addLink(to.id, from.id, edgeData);
                 }
             });
         });
     }
 
-    processFeatures(bikeFeatures, 'bike', 1);
-    processFeatures(residentialFeatures, 'residential', 3);
+    layers.forEach(function (layer) {
+        processFeatures(layer.features || [], layer.type, layer.weight);
+    });
 
     console.log('✓ Graph built: ' + graph.getNodesCount() + ' nodes, ' + graph.getLinksCount() + ' edges');
 
     return { graph: graph, nodeMap: nodeMap, nodeCount: nodeCount };
+}
+
+// ----------------------------------------------------------------------------
+// Connectivity diagnostic: connected components (BFS, ignoring edge direction)
+// ----------------------------------------------------------------------------
+
+function safeRoutingComputeComponents(graph) {
+    var componentOf = {};
+    var components = [];
+
+    graph.forEachNode(function (start) {
+        if (componentOf[start.id] !== undefined) return;
+        var idx = components.length;
+        var queue = [start.id];
+        var size = 0;
+        componentOf[start.id] = idx;
+        while (queue.length) {
+            var id = queue.pop();
+            size++;
+            graph.forEachLinkedNode(id, function (other) {
+                if (componentOf[other.id] === undefined) {
+                    componentOf[other.id] = idx;
+                    queue.push(other.id);
+                }
+            });
+        }
+        var d = start.data || {};
+        components.push({ index: idx, size: size, sample: [d.lat, d.lon] });
+    });
+
+    var total = graph.getNodesCount();
+    var bySize = components.slice().sort(function (a, b) { return b.size - a.size; });
+    var largest = bySize[0] || { size: 0 };
+
+    var result = {
+        count: components.length,
+        totalNodes: total,
+        largest: largest,
+        largestPercent: total ? +(largest.size / total * 100).toFixed(1) : 0,
+        smallest: bySize.slice(-5).reverse(),
+        components: bySize,        // all components, largest first
+        componentOf: componentOf   // nodeId → component index
+    };
+
+    console.log('Graph components: ' + result.count);
+    console.log('Largest component: ' + largest.size + ' nodes (' + result.largestPercent + '% of total)');
+    console.log('Smallest 5 components: ' + result.smallest.map(function (c) {
+        return c.size + ' nodes @ ' + c.sample[0] + ',' + c.sample[1];
+    }).join(' | '));
+    if (result.largestPercent < 95) {
+        console.warn('⚠ Largest component below 95% — inspect window.safeRoutingComponents.components for gap locations');
+    }
+    return result;
 }
 
 // ----------------------------------------------------------------------------
@@ -2812,20 +2877,29 @@ function initSafeRouting() {
 
     Promise.all([
         routeLoadBikeInfra(),
-        safeRoutingLoadResidential()
+        safeRoutingLoadResidential(),
+        safeRoutingLoadPedestrian(),
+        safeRoutingLoadManifest()
     ]).then(function (results) {
         var infra = results[0] || [];
         var streets = results[1] || [];
+        var footways = results[2] || [];
 
         window.bikeInfrastructure = { type: 'FeatureCollection', features: infra };
         window.residentialStreets = { type: 'FeatureCollection', features: streets };
+        window.pedestrianWays = { type: 'FeatureCollection', features: footways };
 
         console.log('✓ Safe routing data ready ('
             + infra.length + ' bike infra + '
-            + streets.length + ' residential streets)');
+            + streets.length + ' residential streets + '
+            + footways.length + ' footways)');
 
         try {
-            var result = safeRoutingBuildGraph(infra, streets);
+            var result = safeRoutingBuildGraph([
+                { features: infra, type: 'bike', weight: 1 },
+                { features: footways, type: 'pedestrian', weight: 2 },
+                { features: streets, type: 'residential', weight: 3 }
+            ]);
             if (result) {
                 window.safeRoutingGraph = result.graph;
                 window.safeRoutingNodeMap = result.nodeMap;
@@ -2833,6 +2907,7 @@ function initSafeRouting() {
                 console.log('✓ Safe routing graph stored on window — '
                     + result.graph.getNodesCount() + ' nodes, '
                     + result.graph.getLinksCount() + ' edges');
+                window.safeRoutingComponents = safeRoutingComputeComponents(result.graph);
             }
         } catch (err) {
             console.error('✗ Graph building failed:', err);
