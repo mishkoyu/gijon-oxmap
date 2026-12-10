@@ -1903,7 +1903,11 @@ function safeRoutingFindPath(startNodeId, endNodeId) {
     });
 
     var path = pathFinder.find(startNodeId, endNodeId);
-    return (path && path.length > 1) ? path : null;
+    if (!path || path.length < 2) return null;
+    // ngraph.path returns the path destination-first: order it start → end
+    // (route.coordinates, steps and navigation all assume origin first)
+    if (path[0].id !== startNodeId && path[path.length - 1].id === startNodeId) path.reverse();
+    return path;
 }
 
 function safeRoutingPathToCoords(nodePath) {
@@ -2047,7 +2051,14 @@ function calculateSafeRoute(fromLat, fromLon, toLat, toLon) {
 // ---------- Turn-by-turn steps for the safe route ----------
 // Same shape as GraphHopper steps: [{ text, distance, startIdx, endIdx, sign, streetName }]
 // (plus `type`). Consecutive edges with the same name (or the same type when unnamed)
-// form one step; a dismount edge is always its own step.
+// form one step; a dismount edge is always its own step. Then:
+//  - unnamed footway/path edges borrow the nearest named street within 15 m (pavements)
+//  - dismounts under 5 m are dropped (distance added to the step before)
+//  - other steps under 15 m are merged into the step that follows (keeping their turn)
+
+var STEP_PAVEMENT_NAME_M = 15;   // pavement borrows a street name within this distance
+var STEP_MIN_M = 15;             // shorter (non-dismount) steps are merged
+var STEP_MIN_DISMOUNT_M = 5;     // shorter dismounts are not shown
 
 function safeRoutingLinkBetween(graph, fromId, toId) {
     var found = null;
@@ -2077,56 +2088,175 @@ function safeRoutingStepBearing(coords, step, atEnd) {
     return navBearing(a, b);
 }
 
+// Lazy spatial index (50 m grid, local metres) of named street segments, used to name pavements.
+// Streets = data/network/streets.geojson plus named road features of the bike-infra data
+// (the OSM export has no primary/secondary roads).
+var _safeRoutingNameIndex = null;
+var SR_M_LAT = 111320, SR_M_LON = 111320 * Math.cos(43.53 * Math.PI / 180), SR_NAME_CELL = 50;
+
+function safeRoutingNameIndex() {
+    if (_safeRoutingNameIndex) return _safeRoutingNameIndex;
+    var grid = {};
+    var feats = ((window.residentialStreets && window.residentialStreets.features) || []).concat(
+        ((window.bikeInfrastructure && window.bikeInfrastructure.features) || []).filter(function (f) {
+            var hw = f.properties && f.properties.highway;
+            return hw && !/^(cycleway|footway|path|pedestrian|steps)$/.test(hw);
+        }));
+    feats.forEach(function (f) {
+        var name = f.properties && f.properties.name;
+        if (!name || !f.geometry) return;
+        var lines = f.geometry.type === 'LineString' ? [f.geometry.coordinates]
+            : f.geometry.type === 'MultiLineString' ? f.geometry.coordinates : [];
+        lines.forEach(function (cs) {
+            for (var i = 0; i < cs.length - 1; i++) {
+                var ax = cs[i][0] * SR_M_LON, ay = cs[i][1] * SR_M_LAT;
+                var bx = cs[i + 1][0] * SR_M_LON, by = cs[i + 1][1] * SR_M_LAT;
+                var seg = { ax: ax, ay: ay, bx: bx, by: by, name: name };
+                // register in every cell the segment's bbox touches
+                for (var cx = Math.floor(Math.min(ax, bx) / SR_NAME_CELL); cx <= Math.floor(Math.max(ax, bx) / SR_NAME_CELL); cx++) {
+                    for (var cy = Math.floor(Math.min(ay, by) / SR_NAME_CELL); cy <= Math.floor(Math.max(ay, by) / SR_NAME_CELL); cy++) {
+                        (grid[cx + ':' + cy] || (grid[cx + ':' + cy] = [])).push(seg);
+                    }
+                }
+            }
+        });
+    });
+    _safeRoutingNameIndex = grid;
+    return grid;
+}
+
+// Name of the nearest named street within STEP_PAVEMENT_NAME_M of a [lon, lat] point, or null
+function safeRoutingNearestStreetName(pt) {
+    var grid = safeRoutingNameIndex();
+    var px = pt[0] * SR_M_LON, py = pt[1] * SR_M_LAT;
+    var cx = Math.floor(px / SR_NAME_CELL), cy = Math.floor(py / SR_NAME_CELL);
+    var best = null, bestD = STEP_PAVEMENT_NAME_M;
+    for (var dx = -1; dx <= 1; dx++) {
+        for (var dy = -1; dy <= 1; dy++) {
+            var cell = grid[(cx + dx) + ':' + (cy + dy)];
+            if (!cell) continue;
+            for (var k = 0; k < cell.length; k++) {
+                var s = cell[k], ex = s.bx - s.ax, ey = s.by - s.ay, len2 = ex * ex + ey * ey;
+                var t = len2 > 0 ? Math.max(0, Math.min(1, ((px - s.ax) * ex + (py - s.ay) * ey) / len2)) : 0;
+                var d = Math.hypot(s.ax + t * ex - px, s.ay + t * ey - py);
+                if (d <= bestD) { bestD = d; best = s.name; }
+            }
+        }
+    }
+    return best;
+}
+
 function safeRoutingStepLabel(step) {
     if (step.streetName) return step.streetName;
     if (step.type === 'bike') return 'el carril bici';
-    if (step.type === 'pedestrian') return 'la senda';
+    if (step.type === 'pedestrian') return step.highway === 'cycleway' ? 'el carril bici' : 'el camino peatonal';
     return 'la calle';
+}
+
+function safeRoutingTurnSign(angle) {
+    if (Math.abs(angle) <= NAV_TURN_DEG) return 0;
+    if (Math.abs(angle) > 150) return -98;
+    return angle > 0 ? 2 : -2;
 }
 
 function safeRoutingBuildSteps(nodePath, coords) {
     var graph = window.safeRoutingGraph;
     if (!graph || !nodePath || nodePath.length < 2 || coords.length !== nodePath.length) return [];
 
+    // 1. Group edges (pavements borrow the nearest street name first)
     var steps = [], cur = null;
     for (var i = 0; i < nodePath.length - 1; i++) {
         var link = safeRoutingLinkBetween(graph, nodePath[i].id, nodePath[i + 1].id);
-        var d = link ? link.data : { type: 'residential', distance: 0, name: null };
-        var key = d.type === 'dismount' ? null : (d.name ? 'n:' + d.name : 't:' + d.type);
+        var d = link ? link.data : { type: 'residential', distance: 0, name: null, highway: null };
+        var name = d.name || null;
+        if (!name && d.type === 'pedestrian' && (d.highway === 'footway' || d.highway === 'path')) {
+            var a = coords[i], b = coords[i + 1];
+            name = safeRoutingNearestStreetName([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+        }
+        var key = d.type === 'dismount' ? null : (name ? 'n:' + name : 't:' + d.type + ':' + (d.type === 'pedestrian' && d.highway === 'cycleway' ? 'cw' : ''));
         if (cur && key !== null && cur.key === key) {
             cur.endIdx = i + 1;
             cur.distance += d.distance;
         } else {
-            cur = { key: key, type: d.type, streetName: d.name || null, startIdx: i, endIdx: i + 1, distance: d.distance };
+            cur = { key: key, type: d.type, highway: d.highway || null, streetName: name,
+                    startIdx: i, endIdx: i + 1, distance: d.distance };
             steps.push(cur);
         }
     }
 
+    // 2. Turn direction of each raw step vs the step before it
     steps.forEach(function (st, k) {
-        var prev = steps[k - 1], next = steps[k + 1];
-        var dist = safeRoutingFormatDist(st.distance);
+        st.sign = (k > 0 && st.type !== 'dismount')
+            ? safeRoutingTurnSign(navAngleDiff(safeRoutingStepBearing(coords, st, false) - safeRoutingStepBearing(coords, steps[k - 1], true)))
+            : 0;
+    });
+
+    // 3. Drop short dismounts: distance goes to the step before (or after, at the start)
+    for (i = 0; i < steps.length; i++) {
+        var st = steps[i];
+        if (st.type !== 'dismount' || st.distance >= STEP_MIN_DISMOUNT_M) continue;
+        var host = steps[i - 1] || steps[i + 1];
+        if (!host) continue;
+        if (host === steps[i - 1]) host.endIdx = st.endIdx; else host.startIdx = st.startIdx;
+        host.distance += st.distance;
+        steps.splice(i, 1);
+        i--;
+    }
+
+    // 4. Merge consecutive same-key steps (can appear after step 3 / 5)
+    function joinSameKey() {
+        for (var j = 1; j < steps.length; j++) {
+            var p = steps[j - 1], s = steps[j];
+            if (p.key !== null && p.key === s.key) {
+                p.endIdx = s.endIdx; p.distance += s.distance;
+                steps.splice(j, 1); j--;
+            }
+        }
+    }
+    joinSameKey();
+
+    // 5. Merge short non-dismount steps into the following step (keep their turn);
+    //    if the next one is a dismount or there is none, into the previous non-dismount step
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (i = 0; i < steps.length; i++) {
+            var sh = steps[i];
+            if (sh.type === 'dismount' || sh.distance >= STEP_MIN_M || steps.length < 2) continue;
+            var next = steps[i + 1], prev = steps[i - 1];
+            if (next && next.type !== 'dismount') {
+                next.startIdx = sh.startIdx;
+                next.distance += sh.distance;
+                if (sh.sign !== 0) next.sign = sh.sign;
+            } else if (prev && prev.type !== 'dismount') {
+                prev.endIdx = sh.endIdx;
+                prev.distance += sh.distance;
+            } else continue; // isolated between dismounts: keep it
+            steps.splice(i, 1);
+            joinSameKey();
+            changed = true;
+            break;
+        }
+    }
+
+    // 6. Text
+    steps.forEach(function (st, k) {
+        var next = steps[k + 1];
         if (st.type === 'dismount') {
             var target = !next ? 'tu destino' : next.type === 'bike' ? 'el carril'
-                : next.type === 'pedestrian' ? 'la senda' : 'la calle';
+                : next.type === 'pedestrian' ? (next.highway === 'cycleway' ? 'el carril' : 'el camino peatonal') : 'la calle';
             st.sign = 0;
             st.text = 'Empuja la bici unos ' + Math.max(1, Math.round(st.distance)) + ' m hasta ' + target;
         } else {
-            var label = safeRoutingStepLabel(st);
-            // Same left/right rule as navigation: > 30° is a turn, beyond ±150° a U-turn
-            var angle = prev ? navAngleDiff(safeRoutingStepBearing(coords, st, false) - safeRoutingStepBearing(coords, prev, true)) : 0;
-            if (Math.abs(angle) <= NAV_TURN_DEG) {
-                st.sign = 0;
-                st.text = 'Sigue por ' + label + ', ' + dist;
-            } else if (Math.abs(angle) > 150) {
-                st.sign = -98;
-                st.text = 'Da la vuelta y sigue por ' + label + ', ' + dist;
-            } else {
-                st.sign = angle > 0 ? 2 : -2;
-                st.text = 'Gira a la ' + (angle > 0 ? 'derecha' : 'izquierda') + ' en ' + label + ', sigue ' + dist;
-            }
+            var label = safeRoutingStepLabel(st), dist = safeRoutingFormatDist(st.distance);
+            if (k === 0) st.sign = 0;
+            if (st.sign === 0) st.text = 'Sigue por ' + label + ', ' + dist;
+            else if (st.sign === -98) st.text = 'Da la vuelta y sigue por ' + label + ', ' + dist;
+            else st.text = 'Gira a la ' + (st.sign > 0 ? 'derecha' : 'izquierda') + ' en ' + label + ', sigue ' + dist;
         }
         st.distance = Math.round(st.distance);
         delete st.key;
+        delete st.highway;
     });
 
     var last = coords.length - 1;
@@ -2289,8 +2419,11 @@ var NAV_MAX_ACCURACY_M = 30;       // fixes less accurate than this are ignored
 var NAV_MAX_JUMP_MS = 25;          // implied speed above this (90 km/h) = impossible jump
 var NAV_JUMP_ACCEPT_AFTER = 3;     // ...unless this many jumps in a row agree (the old fix was the bad one)
 var NAV_SMOOTH_ALPHA = 0.4;        // exponential smoothing of lat/lon
-var NAV_STOPPED_KMH = 1;           // below this for NAV_STOPPED_MS = stopped → freeze position
-var NAV_STOPPED_MS = 5000;
+var NAV_STOPPED_KMH = 1;           // GPS speed below this for NAV_STOPPED_MS = stopped → freeze at an anchor
+var NAV_STOPPED_MS = 2000;
+var NAV_MOVING_KMH = 2;            // GPS speed above this unfreezes
+var NAV_UNFREEZE_MIN_M = 15;       // ...or smoothed position further than max(this, k × accuracy) from the anchor
+var NAV_UNFREEZE_ACC_MULT = 3;
 var NAV_DISPLAY_SNAP_M = 15;       // marker drawn on the route when this close to it
 
 window.navigationState = { active: false, routeType: null, destination: null };
@@ -2516,23 +2649,36 @@ function navFilterFix(pos, now) {
             f.smoothed = null; // several jumps in a row agree: restart from here
         }
     }
-    var impliedKmh = f.lastRaw ? navDist(f.lastRaw.p, raw) / Math.max(0.5, (now - f.lastRaw.t) / 1000) * 3.6 : null;
     f.jumpStreak = 0;
     f.lastRaw = { p: raw, t: now };
 
-    // Stopped detection: device-reported speed (Doppler) when available
-    var kmh = (typeof c.speed === 'number' && isFinite(c.speed)) ? c.speed * 3.6 : impliedKmh;
-    if (kmh !== null && kmh < NAV_STOPPED_KMH) { if (!f.stoppedSince) f.stoppedSince = now; }
-    else f.stoppedSince = null;
-    var frozen = f.smoothed && f.stoppedSince && now - f.stoppedSince >= NAV_STOPPED_MS;
-
-    if (!f.smoothed) f.smoothed = raw.slice();
-    else if (!frozen) {
+    // Smoothed position is always updated; while frozen the OUTPUT stays at the anchor
+    if (!f.smoothed) {
+        f.smoothed = raw.slice();
+        f.anchor = raw.slice(); // first fix (navigation start or filter restart): freeze immediately
+        f.stoppedSince = null;
+    } else {
         f.smoothed = [f.smoothed[0] + NAV_SMOOTH_ALPHA * (raw[0] - f.smoothed[0]),
                       f.smoothed[1] + NAV_SMOOTH_ALPHA * (raw[1] - f.smoothed[1])];
     }
-    f.frozen = !!frozen;
-    return f.smoothed.slice();
+
+    // Device-reported speed (Doppler) only; null when the phone doesn't report it
+    var kmh = (typeof c.speed === 'number' && isFinite(c.speed)) ? c.speed * 3.6 : null;
+    var acc = (typeof c.accuracy === 'number' && isFinite(c.accuracy)) ? c.accuracy : 0;
+
+    if (f.anchor) {
+        // Unfreeze on real movement: far from the anchor, or GPS speed clearly above walking-the-bike pace
+        var away = navDist(f.anchor, f.smoothed) > Math.max(NAV_UNFREEZE_MIN_M, NAV_UNFREEZE_ACC_MULT * acc);
+        if (away || (kmh !== null && kmh > NAV_MOVING_KMH)) { f.anchor = null; f.stoppedSince = null; }
+    } else if (kmh !== null && kmh < NAV_STOPPED_KMH) {
+        // Speed unknown never freezes (only the anchor/distance rule applies)
+        if (!f.stoppedSince) f.stoppedSince = now;
+        if (now - f.stoppedSince >= NAV_STOPPED_MS) f.anchor = f.smoothed.slice();
+    } else {
+        f.stoppedSince = null;
+    }
+    f.frozen = !!f.anchor;
+    return (f.anchor || f.smoothed).slice();
 }
 
 function navLogRejected(now, force) {
@@ -2828,7 +2974,7 @@ function navBegin() {
         lastFix: null, snap: null, history: [],
         offSince: null, lastRecalcAt: 0, recalculating: false, statusHoldUntil: 0,
         followPausedUntil: 0,
-        filter: { lastRaw: null, smoothed: null, stoppedSince: null, frozen: false, jumpStreak: 0,
+        filter: { lastRaw: null, smoothed: null, anchor: null, stoppedSince: null, frozen: false, jumpStreak: 0,
                   rejAccuracy: 0, rejJump: 0, totalRejected: 0, logAt: Date.now() },
         displayP: null,
         headingUp: true, heading: null, headingAnchor: null, hasCentred: false, selfZoom: false,
