@@ -352,6 +352,33 @@ DELETE /api/reimaginacion-variants/{id}/delete-with-token/  Soft delete (anonymo
 - **Toggle:** `#nav-heading-toggle` sits at the bottom centre, outside `#map`, so it never rotates. It reads "🧭 Norte arriba" or "🚴 Dirección de marcha". Heading-up is the default on start. Stopping navigation resets the bearing to 0.
 - UI panels (search, layers, legend, nav card) live outside `#map`, and Leaflet controls and markers stay upright, so only the tiles and vectors rotate. The user marker is not rotated.
 
+**Street-name instructions (v0.8):**
+- Every route object can carry `steps: [{text, distance, startIdx, endIdx, sign, streetName}]`, where the indices point into `route.coordinates`.
+- **Fast/walk route:** `routeFetchGraphHopper()` sends `instructions=true&locale=es` and maps `paths[0].instructions` as-is: `interval` becomes `startIdx`/`endIdx`, and `street_name` becomes `streetName`. GraphHopper's Spanish text is never translated or rewritten. If a response has no instructions, a warning is logged.
+- **Safe route:** graph edges now carry `name` (the source feature's `name`, or `null`) next to `type`. Dismount edges have `name: null`. `safeRoutingBuildSteps(nodePath, coords)` is called from `calculateSafeRoute()`.
+  - It groups consecutive edges with the same name, or the same type when unnamed. A dismount is always its own step.
+  - Text forms:
+    - "Sigue por Calle X, 200 m"
+    - "Gira a la izquierda/derecha en Calle X, sigue 200 m" (bearing change > 30°, measured over the last/first ~10 m of the two steps)
+    - "Da la vuelta y sigue por …" (beyond ±150°)
+    - "Empuja la bici unos 16 m hasta el carril / la calle / la senda"
+  - Unnamed fallbacks: "el carril bici", "la senda" (any footway, including unnamed sidewalks) and "la calle".
+  - A final "Llegada a tu destino" step (sign 4) is appended. Step distances are rounded to 10 m (min 10 m) under 100 m, to 50 m up to 1 km, then shown as "1,9 km".
+- **Navigation:** `navPrepareRoute()` places each step by its distance along the route. `navNextInstruction()` picks the first step not yet passed (3 m tolerance). The card shows the distance on top (`#nav-step-dist`: "En 150 m" / "Ahora") and the step text below. Distances use the existing rounding. Routes without `steps` fall back to the bearing-based `navInstruction()`.
+- **Data note:** sidewalks are separate unnamed OSM footways, and footways (weight 2) beat streets (weight 3). So many safe routes read "Sigue por la senda" where a street name would be nicer. Emilio Tuya→Carlos III is a single "la senda" step. Very short named pieces (~10 m) and 2–3 m dismounts also become their own steps.
+
+**GPS filter (v0.8, `navFilterFix()`):** only the position used for the marker, follow, progress, off-route and bearing is filtered. Routing is unaffected.
+1. Fixes with `accuracy > 30 m` are ignored, and the last good fix is kept.
+2. A fix implying more than 25 m/s (90 km/h) from the last accepted fix is ignored. After 3 such jumps in a row, the new location is accepted and smoothing restarts, so one bad accepted fix can't lock the filter.
+3. Exponential smoothing with α 0.4 on lat/lon. Below 1 km/h for 5 s, the position freezes. Speed comes from `coords.speed` when the device reports it, otherwise from the implied speed between fixes, which with ±8 m noise rarely drops under 1 km/h. So freezing in practice relies on the phone's Doppler speed.
+4. The marker (`_nav.displayP`) is drawn on the nearest route point when the smoothed position is within 15 m of the route. Otherwise it uses the smoothed position. `_nav.lastFix.p` stays the smoothed, unsnapped position, which drives the off-route check and recalculation origin.
+5. The heading anchor bearing uses the filtered position, keeping the 5 m minimum and 3° threshold. GPS `coords.heading` above 2 km/h is still source 1.
+- Rejected counts are logged at most once a minute ("GPS: N fixes ignored in the last 60 s (accuracy > 30 m: a, jump > 90 km/h: b)") and once more on stop. If no fix has been accepted yet and some were rejected, the status reads "Señal GPS débil…".
+- Constants `NAV_MAX_ACCURACY_M`, `NAV_MAX_JUMP_MS`, `NAV_JUMP_ACCEPT_AFTER`, `NAV_SMOOTH_ALPHA`, `NAV_STOPPED_KMH`, `NAV_STOPPED_MS` and `NAV_DISPLAY_SNAP_M` are at the top of the LIVE NAVIGATION section.
+- Measured in headless Chrome:
+  - Stationary with ±8 m noise for 60 s: the map never rotated. The marker froze after 5 s; before that it moved 7 m in total, at most 3.8 m from its start.
+  - Riding a 300 m line with ±8 m noise: mean deviation went from 4.06 m (raw) to 2.17 m (smoothed), and to 0 m for the snapped marker.
+
 ### 10. Safe Routing Network (Track 2 / Phase B)
 
 **Concept:** The safe bike route ("🚴 Segura") runs A* (ngraph.path) over one connected graph. The graph merges the government bike infrastructure, OSM streets and OSM footways. The GraphHopper "⚡ Rápida" route does not use this graph.
@@ -626,7 +653,10 @@ Desktop browsers use IP/WiFi triangulation (inaccurate). Feature works best on m
 ### 4. Rate Limiting by IP
 Multiple users behind same NAT share one IP limit. Will improve with user accounts.
 
-### 5. Anonymous Deletion Scope
+### 5. GraphHopper API Key Placeholder
+`routeFetchGraphHopper()` sends `key=[YOUR_API_KEY]`, a placeholder committed in "api for grasshopper". Until a real key is configured, the ⚡ fast route and walk mode fail, and only the safe route works.
+
+### 6. Anonymous Deletion Scope
 Reimaginacion variant deletion via localStorage token only works from same browser/device. No cross-device deletion for anonymous users.
 
 ---
@@ -795,6 +825,11 @@ git clone https://github.com/mishkoyu/oxmap-backend
 - Route objects carry `transferCount` / `dismountSegments` (dismounts count as not protected)
 - Largest component 98.4% (was 97.1%), 112 components (was 131)
 
+**v0.8 - Street Names in Navigation + Smoother GPS (December 2026)**
+- Route `steps` from GraphHopper instructions (fast/walk) and from edge names (safe route)
+- Navigation card: "En 150 m" + step text; bearing-based turns kept as fallback
+- GPS filter: accuracy > 30 m and > 90 km/h jumps ignored, α 0.4 smoothing, freeze when stopped, marker snapped to the route within 15 m
+
 ---
 
 ## Planned Features
@@ -818,4 +853,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.7)*
+*Last updated: December 2026 (v0.8)*

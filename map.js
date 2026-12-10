@@ -1588,7 +1588,7 @@ function routeCalculate() {
 }
 
 function routeFetchGraphHopper(profile) {
-    var url = 'https://graphhopper.com/api/1/route?profile=' + profile + '&locale=es&points_encoded=false'
+    var url = 'https://graphhopper.com/api/1/route?profile=' + profile + '&locale=es&instructions=true&points_encoded=false'
         + '&point=' + routeFromCoords[0] + ',' + routeFromCoords[1]
         + '&point=' + routeToCoords[0] + ',' + routeToCoords[1]
         + '&key=[YOUR_API_KEY]';
@@ -1601,9 +1601,23 @@ function routeFetchGraphHopper(profile) {
             var coords = path.points.coordinates;
             var distKm = path.distance / 1000;
             var durMin = Math.round(path.time / 60000);
+            if (!path.instructions) console.warn('⚠ GraphHopper response has no instructions');
+            // GraphHopper's Spanish text is used as-is; interval = [first, last] point index
+            var steps = (path.instructions || []).map(function (ins) {
+                var iv = ins.interval || [0, 0];
+                return {
+                    text: ins.text || '',
+                    distance: Math.round(ins.distance || 0),
+                    startIdx: iv[0],
+                    endIdx: iv[1],
+                    sign: ins.sign,
+                    streetName: ins.street_name || null
+                };
+            });
             return {
                 coordinates: coords,
                 coordsRaw: coords,
+                steps: steps,
                 geometry: path.points,
                 distKm: distKm,
                 durMin: durMin,
@@ -2008,6 +2022,7 @@ function calculateSafeRoute(fromLat, fromLon, toLat, toLon) {
 
     var coords = safeRoutingPathToCoords(nodePath);
     var score = safeRoutingScorePath(nodePath);
+    var steps = safeRoutingBuildSteps(nodePath, coords);
     var distKm = calculateRouteDistance(coords);
     var durMin = Math.round((distKm / 15) * 60);
 
@@ -2024,8 +2039,99 @@ function calculateSafeRoute(fromLat, fromLon, toLat, toLon) {
         distance: distKm,
         duration: durMin,
         transferCount: score.transferCount,
-        dismountSegments: score.dismountSegments
+        dismountSegments: score.dismountSegments,
+        steps: steps
     };
+}
+
+// ---------- Turn-by-turn steps for the safe route ----------
+// Same shape as GraphHopper steps: [{ text, distance, startIdx, endIdx, sign, streetName }]
+// (plus `type`). Consecutive edges with the same name (or the same type when unnamed)
+// form one step; a dismount edge is always its own step.
+
+function safeRoutingLinkBetween(graph, fromId, toId) {
+    var found = null;
+    graph.forEachLinkedNode(fromId, function (linkedNode, link) {
+        if (link.toId === toId || link.fromId === toId) found = link;
+    });
+    return found;
+}
+
+function safeRoutingFormatDist(m) {
+    if (m >= 1000) return (Math.round(m / 100) / 10).toString().replace('.', ',') + ' km';
+    return Math.max(10, navRoundDist(m)) + ' m';
+}
+
+// Bearing over the first / last ~10 m of a step (single 1 m grid segments are too noisy)
+function safeRoutingStepBearing(coords, step, atEnd) {
+    var i, a, b;
+    if (atEnd) {
+        b = coords[step.endIdx];
+        for (i = step.endIdx - 1; i > step.startIdx && navDist(coords[i], b) < 10; i--) { }
+        a = coords[i];
+    } else {
+        a = coords[step.startIdx];
+        for (i = step.startIdx + 1; i < step.endIdx && navDist(a, coords[i]) < 10; i++) { }
+        b = coords[i];
+    }
+    return navBearing(a, b);
+}
+
+function safeRoutingStepLabel(step) {
+    if (step.streetName) return step.streetName;
+    if (step.type === 'bike') return 'el carril bici';
+    if (step.type === 'pedestrian') return 'la senda';
+    return 'la calle';
+}
+
+function safeRoutingBuildSteps(nodePath, coords) {
+    var graph = window.safeRoutingGraph;
+    if (!graph || !nodePath || nodePath.length < 2 || coords.length !== nodePath.length) return [];
+
+    var steps = [], cur = null;
+    for (var i = 0; i < nodePath.length - 1; i++) {
+        var link = safeRoutingLinkBetween(graph, nodePath[i].id, nodePath[i + 1].id);
+        var d = link ? link.data : { type: 'residential', distance: 0, name: null };
+        var key = d.type === 'dismount' ? null : (d.name ? 'n:' + d.name : 't:' + d.type);
+        if (cur && key !== null && cur.key === key) {
+            cur.endIdx = i + 1;
+            cur.distance += d.distance;
+        } else {
+            cur = { key: key, type: d.type, streetName: d.name || null, startIdx: i, endIdx: i + 1, distance: d.distance };
+            steps.push(cur);
+        }
+    }
+
+    steps.forEach(function (st, k) {
+        var prev = steps[k - 1], next = steps[k + 1];
+        var dist = safeRoutingFormatDist(st.distance);
+        if (st.type === 'dismount') {
+            var target = !next ? 'tu destino' : next.type === 'bike' ? 'el carril'
+                : next.type === 'pedestrian' ? 'la senda' : 'la calle';
+            st.sign = 0;
+            st.text = 'Empuja la bici unos ' + Math.max(1, Math.round(st.distance)) + ' m hasta ' + target;
+        } else {
+            var label = safeRoutingStepLabel(st);
+            // Same left/right rule as navigation: > 30° is a turn, beyond ±150° a U-turn
+            var angle = prev ? navAngleDiff(safeRoutingStepBearing(coords, st, false) - safeRoutingStepBearing(coords, prev, true)) : 0;
+            if (Math.abs(angle) <= NAV_TURN_DEG) {
+                st.sign = 0;
+                st.text = 'Sigue por ' + label + ', ' + dist;
+            } else if (Math.abs(angle) > 150) {
+                st.sign = -98;
+                st.text = 'Da la vuelta y sigue por ' + label + ', ' + dist;
+            } else {
+                st.sign = angle > 0 ? 2 : -2;
+                st.text = 'Gira a la ' + (angle > 0 ? 'derecha' : 'izquierda') + ' en ' + label + ', sigue ' + dist;
+            }
+        }
+        st.distance = Math.round(st.distance);
+        delete st.key;
+    });
+
+    var last = coords.length - 1;
+    steps.push({ text: 'Llegada a tu destino', distance: 0, startIdx: last, endIdx: last, sign: 4, streetName: null, type: 'finish' });
+    return steps;
 }
 
 function routeDrawSafeRoute(result) {
@@ -2178,6 +2284,14 @@ var NAV_GPS_WAIT_MS = 15000;
 var NAV_TURN_DEG = 30;
 var NAV_TURN_GROUP_M = 20;
 var NAV_DEFAULT_KMH = 15;
+// GPS filter (display / follow / progress / bearing only — routing is unaffected)
+var NAV_MAX_ACCURACY_M = 30;       // fixes less accurate than this are ignored
+var NAV_MAX_JUMP_MS = 25;          // implied speed above this (90 km/h) = impossible jump
+var NAV_JUMP_ACCEPT_AFTER = 3;     // ...unless this many jumps in a row agree (the old fix was the bad one)
+var NAV_SMOOTH_ALPHA = 0.4;        // exponential smoothing of lat/lon
+var NAV_STOPPED_KMH = 1;           // below this for NAV_STOPPED_MS = stopped → freeze position
+var NAV_STOPPED_MS = 5000;
+var NAV_DISPLAY_SNAP_M = 15;       // marker drawn on the route when this close to it
 
 window.navigationState = { active: false, routeType: null, destination: null };
 var _nav = null;           // internal state while navigating
@@ -2208,15 +2322,25 @@ function navAngleDiff(d) {
     return d === -180 ? 180 : d;
 }
 
-// Clean coordinates, build cumulative distances and detect turns once per route
+// Clean coordinates, build cumulative distances and detect turns once per route.
+// Route steps (GraphHopper or safe route) are placed by distance along the route.
 function navPrepareRoute(route) {
-    var pts = [];
+    var pts = [], cum = [], origAlong = [];
     (route.coordinates || []).forEach(function (c) {
-        if (!pts.length || navDist(pts[pts.length - 1], c) > 2) pts.push(c);
+        if (!pts.length) { pts.push(c); cum.push(0); }
+        else if (navDist(pts[pts.length - 1], c) > 2) {
+            cum.push(cum[cum.length - 1] + navDist(pts[pts.length - 1], c));
+            pts.push(c);
+        }
+        origAlong.push(cum[cum.length - 1]); // dropped points sit < 2 m from the last kept one
     });
-    var cum = [0];
-    for (var i = 1; i < pts.length; i++) cum.push(cum[i - 1] + navDist(pts[i - 1], pts[i]));
-    return { pts: pts, cum: cum, total: cum[cum.length - 1] || 0, turns: navDetectTurns(pts, cum) };
+    var steps = [];
+    (route.steps || []).forEach(function (st) {
+        if (!st || !st.text || !origAlong.length) return;
+        var idx = Math.max(0, Math.min(origAlong.length - 1, st.startIdx | 0));
+        steps.push({ text: st.text, along: origAlong[idx], sign: st.sign });
+    });
+    return { pts: pts, cum: cum, total: cum[cum.length - 1] || 0, turns: navDetectTurns(pts, cum), steps: steps };
 }
 
 // A turn = net bearing change > 30° at a vertex. Vertices whose changes lie within
@@ -2297,6 +2421,19 @@ function navInstruction(geo, along) {
     return 'Llegando a tu destino';
 }
 
+// Next instruction for the card: { dist: 'En 150 m' | 'Ahora' | null, text }.
+// Uses route steps when present; otherwise the bearing-based turn detection.
+function navNextInstruction(geo, along) {
+    if (!geo.steps || !geo.steps.length) return { dist: null, text: navInstruction(geo, along) };
+    for (var i = 0; i < geo.steps.length; i++) {
+        var st = geo.steps[i];
+        if (st.along < along - 3) continue; // already passed
+        var d = navRoundDist(Math.max(0, st.along - along));
+        return { dist: d <= 0 ? 'Ahora' : 'En ' + d + ' m', text: st.text };
+    }
+    return { dist: null, text: 'Llegando a tu destino' };
+}
+
 // Average speed (km/h) over the last ~30 s of fixes, or null
 function navMeasuredSpeed() {
     var h = _nav.history;
@@ -2314,6 +2451,14 @@ function navSetStatus(text, warn) {
     var el = document.getElementById('nav-status');
     el.textContent = text;
     el.classList.toggle('warn', !!warn);
+}
+
+function navSetInstruction(text, dist) {
+    document.getElementById('nav-instruction').textContent = text;
+    var el = document.getElementById('nav-step-dist');
+    el.textContent = dist || '';
+    el.style.display = dist ? 'block' : 'none';
+    document.getElementById('nav-card').classList.toggle('has-step-dist', !!dist);
 }
 
 function navShowCard(show) {
@@ -2350,15 +2495,76 @@ document.addEventListener('visibilitychange', function () {
 
 // ---------- core loop ----------
 
+// GPS filter: reject inaccurate fixes and impossible jumps, smooth lat/lon,
+// freeze while stopped. Returns the filtered [lon, lat], or null if rejected.
+function navFilterFix(pos, now) {
+    var c = pos.coords, f = _nav.filter;
+    var raw = [c.longitude, c.latitude];
+
+    if (typeof c.accuracy === 'number' && c.accuracy > NAV_MAX_ACCURACY_M) {
+        f.rejAccuracy++; f.totalRejected++;
+        return null; // keep the last good fix
+    }
+    if (f.lastRaw) {
+        var dt = Math.max(0.5, (now - f.lastRaw.t) / 1000);
+        if (navDist(f.lastRaw.p, raw) / dt > NAV_MAX_JUMP_MS) {
+            f.jumpStreak++;
+            if (f.jumpStreak < NAV_JUMP_ACCEPT_AFTER) {
+                f.rejJump++; f.totalRejected++;
+                return null;
+            }
+            f.smoothed = null; // several jumps in a row agree: restart from here
+        }
+    }
+    var impliedKmh = f.lastRaw ? navDist(f.lastRaw.p, raw) / Math.max(0.5, (now - f.lastRaw.t) / 1000) * 3.6 : null;
+    f.jumpStreak = 0;
+    f.lastRaw = { p: raw, t: now };
+
+    // Stopped detection: device-reported speed (Doppler) when available
+    var kmh = (typeof c.speed === 'number' && isFinite(c.speed)) ? c.speed * 3.6 : impliedKmh;
+    if (kmh !== null && kmh < NAV_STOPPED_KMH) { if (!f.stoppedSince) f.stoppedSince = now; }
+    else f.stoppedSince = null;
+    var frozen = f.smoothed && f.stoppedSince && now - f.stoppedSince >= NAV_STOPPED_MS;
+
+    if (!f.smoothed) f.smoothed = raw.slice();
+    else if (!frozen) {
+        f.smoothed = [f.smoothed[0] + NAV_SMOOTH_ALPHA * (raw[0] - f.smoothed[0]),
+                      f.smoothed[1] + NAV_SMOOTH_ALPHA * (raw[1] - f.smoothed[1])];
+    }
+    f.frozen = !!frozen;
+    return f.smoothed.slice();
+}
+
+function navLogRejected(now, force) {
+    var f = _nav.filter;
+    if (!force && now - f.logAt < 60000) return;
+    if (f.rejAccuracy || f.rejJump) {
+        console.log('GPS: ' + (f.rejAccuracy + f.rejJump) + ' fixes ignored in the last '
+            + Math.round((now - f.logAt) / 1000) + ' s (accuracy > ' + NAV_MAX_ACCURACY_M + ' m: ' + f.rejAccuracy
+            + ', jump > ' + Math.round(NAV_MAX_JUMP_MS * 3.6) + ' km/h: ' + f.rejJump + ')');
+    }
+    f.rejAccuracy = 0; f.rejJump = 0; f.logAt = now;
+}
+
 function navOnPosition(pos) {
     if (!_nav || !_nav.active) return;
     var now = Date.now();
-    var p = [pos.coords.longitude, pos.coords.latitude];
-    var latlng = [p[1], p[0]];
+    var p = navFilterFix(pos, now); // filtered position: progress, off-route, bearing
+    if (!p) return;
     _nav.lastFix = { p: p, t: now };
 
     _nav.history.push({ p: p, t: now });
     while (_nav.history.length && now - _nav.history[0].t > 30000) _nav.history.shift();
+
+    navUpdateHeading(pos, p, now);
+
+    navEvaluate(now);
+    if (!_nav.active) return; // arrived
+
+    // Marker: on the route when close to it, else the filtered position
+    var snap = _nav.snap;
+    _nav.displayP = (snap && snap.dist <= NAV_DISPLAY_SNAP_M) ? snap.point : p;
+    var latlng = [_nav.displayP[1], _nav.displayP[0]];
 
     if (!_nav.userMarker) {
         _nav.userMarker = L.marker(latlng, {
@@ -2368,11 +2574,6 @@ function navOnPosition(pos) {
     } else {
         _nav.userMarker.setLatLng(latlng);
     }
-
-    navUpdateHeading(pos, p, now);
-
-    navEvaluate(now);
-    if (!_nav.active) return; // arrived
 
     if (now >= _nav.followPausedUntil) navFollow(!_nav.hasCentred);
 }
@@ -2386,6 +2587,7 @@ function navHeadingUpActive() {
 // Update the smoothed travel heading (degrees clockwise from north) from a GPS fix.
 // Source 1: coords.heading when moving > 2 km/h. Source 2: bearing from the last
 // heading anchor once we are >= 5 m from it. Otherwise keep the last heading.
+// `p` is the FILTERED position (smoothed, frozen while stopped), not the raw fix.
 function navUpdateHeading(pos, p, now) {
     var c = pos.coords, raw = null;
     var kmh = (typeof c.speed === 'number' && isFinite(c.speed)) ? c.speed * 3.6 : null;
@@ -2421,7 +2623,7 @@ function navApplyBearing(force) {
 // so the road ahead is visible. North-up: centre slightly ahead along the route.
 function navFollow(instant) {
     if (!_nav || !_nav.lastFix) return;
-    var p = _nav.lastFix.p, latlng = L.latLng(p[1], p[0]);
+    var p = _nav.displayP || _nav.lastFix.p, latlng = L.latLng(p[1], p[0]);
     if (instant) {
         _nav.selfZoom = true;
         map.setView(latlng, Math.max(map.getZoom(), 17), { animate: false });
@@ -2481,7 +2683,8 @@ function navEvaluate(now) {
     var kmh = (speed && speed > 3) ? speed : NAV_DEFAULT_KMH;
     document.getElementById('nav-remaining').textContent = (remainingM / 1000).toFixed(1);
     document.getElementById('nav-eta').textContent = Math.max(remainingM > 0 ? 1 : 0, Math.round(remainingM / 1000 / kmh * 60));
-    document.getElementById('nav-instruction').textContent = navInstruction(geo, snap.along);
+    var next = navNextInstruction(geo, snap.along);
+    navSetInstruction(next.text, next.dist);
 
     // Grey out the completed part of the route
     var done = geo.pts.slice(0, snap.idx + 1).concat([snap.point]).map(function (c) { return [c[1], c[0]]; });
@@ -2511,10 +2714,12 @@ function navEvaluate(now) {
 function navTick() {
     if (!_nav || !_nav.active) return;
     var now = Date.now();
+    navLogRejected(now, false);
     if (!_nav.lastFix) {
         if (now - _nav.startedAt > NAV_GPS_WAIT_MS) {
-            navSetStatus('Buscando GPS…', true);
-            document.getElementById('nav-instruction').textContent = 'Buscando GPS…';
+            var weak = _nav.filter.totalRejected > 0;
+            navSetStatus(weak ? 'Señal GPS débil…' : 'Buscando GPS…', true);
+            navSetInstruction('Buscando GPS…', null);
         }
         return;
     }
@@ -2578,7 +2783,7 @@ function navRecalculate() {
 
 function navArrive() {
     navStop({ keepCard: true });
-    document.getElementById('nav-instruction').textContent = '🏁 Has llegado';
+    navSetInstruction('🏁 Has llegado', null);
     document.getElementById('nav-remaining').textContent = '0.0';
     document.getElementById('nav-eta').textContent = '0';
     navSetStatus('Has llegado', false);
@@ -2623,6 +2828,9 @@ function navBegin() {
         lastFix: null, snap: null, history: [],
         offSince: null, lastRecalcAt: 0, recalculating: false, statusHoldUntil: 0,
         followPausedUntil: 0,
+        filter: { lastRaw: null, smoothed: null, stoppedSince: null, frozen: false, jumpStreak: 0,
+                  rejAccuracy: 0, rejJump: 0, totalRejected: 0, logAt: Date.now() },
+        displayP: null,
         headingUp: true, heading: null, headingAnchor: null, hasCentred: false, selfZoom: false,
         userMarker: null, doneLine: null, wakeLock: null,
         watchId: null, tickId: null
@@ -2631,7 +2839,7 @@ function navBegin() {
 
     routeTogglePanel(true);
     navShowCard(true);
-    document.getElementById('nav-instruction').textContent = 'Iniciando GPS…';
+    navSetInstruction('Iniciando GPS…', null);
     document.getElementById('nav-remaining').textContent = (_nav.geo.total / 1000).toFixed(1);
     document.getElementById('nav-eta').textContent = Math.round(_nav.geo.total / 1000 / NAV_DEFAULT_KMH * 60);
     navSetStatus('Iniciando GPS…', false);
@@ -2660,6 +2868,7 @@ function navBegin() {
 function navStop(opts) {
     if (!_nav || !_nav.active) return;
     var ns = _nav;
+    navLogRejected(Date.now(), true);
     ns.active = false;
     if (ns.watchId !== null) navigator.geolocation.clearWatch(ns.watchId);
     clearInterval(ns.tickId);
@@ -2795,6 +3004,7 @@ function safeRoutingBuildGraph(layers) {
             var isOwReverse = (owStr === '-1' || owStr === 'reverse');
             var lanes = props.lanes ? parseInt(props.lanes) : null;
             var highway = props.highway || null;
+            var name = props.name || null;
 
             var lineStrings = [];
             if (geom.type === 'LineString') {
@@ -2814,7 +3024,7 @@ function safeRoutingBuildGraph(layers) {
                     var dy = to.lat - from.lat;
                     var dist = Math.sqrt(dx * dx + dy * dy) * 111320;
 
-                    var edgeData = { weight: weight, distance: dist, type: edgeType, lanes: lanes, highway: highway };
+                    var edgeData = { weight: weight, distance: dist, type: edgeType, lanes: lanes, highway: highway, name: name };
 
                     if (!graph.getNode(from.id)) graph.addNode(from.id, { lat: from.lat, lon: from.lon });
                     if (!graph.getNode(to.id)) graph.addNode(to.id, { lat: to.lat, lon: to.lon });
@@ -2987,6 +3197,7 @@ function safeRoutingAddTransfers(graph) {
                 type: 'dismount',
                 lanes: null,
                 highway: null,
+                name: null,
                 transfer: kind
             };
             graph.addLink(bn.id, cand.node.id, edgeData);

@@ -835,6 +835,24 @@
             padding: 12px 8px;
             margin-bottom: 10px;
         }
+        /* Distance to the next step, joined to the top of the instruction box */
+        #nav-step-dist {
+            font-size: 30px;
+            font-weight: 900;
+            line-height: 1.1;
+            color: #000;
+            background: #fef08a;
+            border: 2px solid #000;
+            border-bottom: none;
+            border-radius: 8px 8px 0 0;
+            padding: 10px 8px 0;
+        }
+        #nav-card.has-step-dist #nav-instruction {
+            border-top: none;
+            border-radius: 0 0 8px 8px;
+            padding-top: 4px;
+            font-size: 22px;
+        }
         #nav-stats {
             display: flex;
             gap: 8px;
@@ -2053,6 +2071,7 @@
         </div>
         </div>
         <div id="nav-card" style="display:none">
+            <div id="nav-step-dist" style="display:none"></div>
             <div id="nav-instruction">Buscando GPS…</div>
             <div id="nav-stats">
                 <div><span id="nav-remaining">–</span><small>km restantes</small></div>
