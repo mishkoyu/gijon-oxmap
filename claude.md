@@ -403,6 +403,18 @@ DELETE /api/reimaginacion-variants/{id}/delete-with-token/  Soft delete (anonymo
   - Riding from stationary: the marker moves 1 s after movement starts when speed is reported, and after 5 s (21 m) without speed.
   - Riding a 300 m line with ±8 m noise: mean deviation went from 4.05 m (raw) to 2.14 m (smoothed), and to 0 m for the snapped marker.
 
+**GPS accuracy readout (v0.11, display only):** `gpsAccuracyShow(acc)` (`map.js`, "LIVE NAVIGATION → UI") writes "Precisión N m" into every `.gps-acc` element.
+- **Where:** `#nav-gps-acc` is a second line under `#nav-status` (both inside `#nav-status-wrap`) in the navigation bar, and `#route-gps-acc` sits under the "Desde" field in the planner. Both stay hidden until the first value arrives. The planner one keeps the last value after navigation stops, so it stays visible when the nav card is hidden.
+- **Source:** the raw `coords.accuracy` of the most recent position, before any filtering. In navigation it's called at the top of `navOnPosition()`, before `navFilterFix()`, so fixes the 30 m gate rejects update it too. During planning, it's fed by `routeGetUserLocation()` (📍 next to "Desde" / "Mi ubicación"), the map 📍 button and "Cómo llegar hasta aquí" (`tap-menu.js`).
+- **Colour (on the raw value):** ≤ 30 m green (`acc-good`), ≤ 50 m orange (`acc-mid`), above red (`acc-bad`). The number is rounded **up**, so a 30.4 m fix that the gate rejects reads "31 m", orange.
+- Spanish `title` tooltip on both labels.
+- It never feeds the filter, start logic, snapping or routing. `NAV_MAX_ACCURACY_M`, `navFilterFix()` and `safeRoutingSnapToNode()` are unchanged.
+- **Measured in headless Chrome:**
+  - Mobile 390×844: the strip is 64 px and the bar 56 px, still 14.2%. The label is 102×13 px under the status. It doesn't overlap the strip, the stats, "Norte arriba" (which ends 12 px above the bar) or "Detener".
+  - Desktop: it is a line between the status and "Detener" in the card. No overlap.
+  - Sequence 45 → 60 → 31 → 30.4 → 25 m: orange "45 m", red "60 m", orange "31 m", orange "31 m", then green "25 m" and navigation starts. The rejected count rose 17 → 26 while the label kept updating.
+- **Pre-existing:** at 390 px the status column is ~100 px wide, so "Señal GPS débil…" is cut to "Señal GPS déb…". This is unchanged by v0.11.
+
 ### 9b. Map Tap Menu (v0.10)
 
 **Concept:** a single tap on an empty map area opens a bottom sheet (`tap-menu.js`, loaded after `user-reports.js`). It offers, in order:
@@ -711,6 +723,37 @@ Multiple users behind same NAT share one IP limit. Will improve with user accoun
 ### 6. Anonymous Deletion Scope
 Reimaginacion variant deletion via localStorage token only works from same browser/device. No cross-device deletion for anonymous users.
 
+### 7. Navigation start investigation (Dec 2026) — DIAGNOSIS ONLY, NO FIX APPLIED
+**Symptom (Android Chrome, Cimavilla):** after pressing start, the strip says "Buscando GPS…" and the bar "Señal GPS débil…", and navigation never starts. The blue 📍 dot looks right, but the route's green start is 150–250 m away, down toward Calle del Rosario.
+
+**Ranked findings:**
+1. **H1, the accuracy gate. Confirmed by code and reproduced; this is the cause.**
+   - `navFilterFix()` (`map.js` L2650) drops every fix with `coords.accuracy > NAV_MAX_ACCURACY_M` (30). `navOnPosition()` returns on `null`, so `_nav.lastFix` stays unset.
+   - `navTick()` (L2879) shows "Señal GPS débil…" only when there is no accepted fix and `totalRejected > 0`. The jump check needs a previous accepted fix, so before the first fix the only possible rejection is accuracy. That label therefore means every fix had accuracy above 30 m.
+   - There is no fallback (no relaxation, timeout or best-fix), so navigation waits forever.
+   - The blue 📍 dot (`index.html` `location-btn`, `getCurrentPosition`) has no accuracy gate and draws no accuracy circle. A fix reported at, say, 45 m can look spot-on.
+   - Reproduced at Casa les Pieces (43.54896, -5.66543): accuracy 45 m or 31 m → 18/18 rejected, "Señal GPS débil…", no marker. Accuracy 25 m → starts within 1 s.
+2. **H2, origin from a coarse fix. Explains the green dot but does not block the start.**
+   - "Mi ubicación" uses `routeGetUserLocation()` (`map.js` L1458–1468): one `getCurrentPosition` with no accuracy check, so a coarse first fix becomes `routeFromCoords`. The green marker (`routeAddEndpointMarkers`) sits exactly there.
+   - `safeRoutingSnapToNode()` (L1851–1875) has no maximum snap distance (it only warns beyond ~1.1 km). It measures raw degrees, without cos(lat), and can pick a node in a small component. Here the user, origin and destination all snapped (4–7 m) into the main component.
+   - There is no "near the route start" check at start. Once a fix is accepted, the normal off-route rule (> 40 m for 5 s) recalculates from the live position. In the reproduction the first point moved from 195 m to 4 m away within 12 s at 25 m accuracy.
+3. **H3, other blockers. Ruled out for this symptom.**
+   - The permission query only blocks on `denied`.
+   - The wake lock is asynchronous and non-blocking.
+   - Off-route, arrival and follow need `_nav.lastFix`.
+   - watchPosition TIMEOUT or UNAVAILABLE errors are ignored, but would show "Buscando GPS…" without "débil".
+
+**To confirm on the phone (no cable needed since v0.11):** the "Precisión N m" label in the planner and the navigation bar shows the raw accuracy. Orange or red while "Señal GPS débil…" is showing confirms H1.
+
+**To confirm on the phone (chrome://inspect):**
+- The 📍 button logs `Location found: … (accuracy: X m)`.
+- After 60 s of navigation the console logs `GPS: N fixes ignored … (accuracy > 30 m: N …)`.
+- H1 holds if X > 30 at start. The distance from the live position to the route's first point (~200 m) does not matter to the start.
+
+**Proposed fix (not applied):**
+- Make the gate adaptive. Until the first fix is accepted, accept fixes up to ~100 m after a few seconds (or the best fix seen), then tighten back to 30 m for smoothing. Show the reported accuracy in the status ("Precisión 45 m").
+- Optional: get the origin from a short watch that waits for accuracy ≤ 50 m, or recalculate right after the first accepted fix when it is more than 40 m from the route start.
+
 ---
 
 ## Investigated & Abandoned
@@ -891,6 +934,9 @@ git clone https://github.com/mishkoyu/oxmap-backend
 - Navigation on mobile: compact top instruction strip + one-row bottom bar (14% of a 390×844 screen); route planner, search and header hidden while navigating
 - Tap on the map: bottom sheet with "Cómo llegar hasta aquí", "¿Qué hay aquí?" (Nominatim reverse + nearby visible items) and "Añadir dato aquí" (reuses the report menu)
 
+**v0.11 - GPS Accuracy Readout (December 2026)**
+- "Precisión N m" label (green ≤ 30 / orange ≤ 50 / red above) in the navigation bar and the route planner, from the raw device accuracy, rejected fixes included. Display only, with no change to the GPS filter or start logic.
+
 ---
 
 ## Planned Features
@@ -914,4 +960,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.10)*
+*Last updated: December 2026 (v0.11)*

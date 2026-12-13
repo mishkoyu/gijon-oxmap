@@ -893,6 +893,19 @@
             margin-bottom: 10px;
         }
         #nav-status.warn { color: #b91c1c; }
+        /* GPS accuracy readout (display only), in the nav bar and the route planner */
+        .gps-acc {
+            font-size: 11px;
+            font-weight: 700;
+            line-height: 1.2;
+            white-space: nowrap;
+        }
+        .gps-acc.acc-good { color: #15803d; }
+        .gps-acc.acc-mid { color: #c2410c; }
+        .gps-acc.acc-bad { color: #b91c1c; }
+        #nav-status-wrap { margin-bottom: 10px; }
+        #nav-status-wrap #nav-status { margin-bottom: 0; }
+        #route-gps-acc { margin-top: 3px; }
         #nav-stop-btn {
             width: 100%;
             padding: 12px;
@@ -1001,9 +1014,13 @@
             }
             #nav-stats span { display: inline; font-size: 20px; }
             #nav-stats small { font-size: 12px; white-space: nowrap; }
-            #nav-status {
+            #nav-status-wrap {
                 flex: 1;
                 min-width: 0;
+                margin: 0;
+            }
+            #nav-status-wrap .gps-acc { overflow: hidden; text-overflow: ellipsis; }
+            #nav-status {
                 margin: 0;
                 font-size: 13px;
                 white-space: nowrap;
@@ -2219,6 +2236,7 @@
                 <button id="route-from-locate" title="Usar mi ubicación">📍</button>
             </div>
             <div id="route-from-dropdown" class="route-dropdown"></div>
+            <div id="route-gps-acc" class="gps-acc" style="display:none" title="Precisión que indica el GPS del teléfono para la última posición recibida"></div>
         </div>
         <div class="route-field">
             <label>Hasta</label>
@@ -2267,7 +2285,10 @@
                 <div><span id="nav-remaining">–</span><small>km restantes</small></div>
                 <div><span id="nav-eta">–</span><small>min</small></div>
             </div>
-            <div id="nav-status">Buscando GPS…</div>
+            <div id="nav-status-wrap">
+                <div id="nav-status">Buscando GPS…</div>
+                <div id="nav-gps-acc" class="gps-acc" style="display:none" title="Precisión que indica el GPS del teléfono para la última posición recibida"></div>
+            </div>
             <button id="nav-stop-btn">■ Detener</button>
         </div>
     </div>
@@ -2746,6 +2767,7 @@
                     const accuracy = position.coords.accuracy;
 
                     console.log(`Location found: ${lat}, ${lng} (accuracy: ${accuracy}m)`);
+                    if (typeof gpsAccuracyShow === 'function') gpsAccuracyShow(accuracy);
 
                     // Remove old marker if exists
                     if (userLocationMarker) {

@@ -1461,7 +1461,7 @@ function routeGetUserLocation(callback) {
         return;
     }
     navigator.geolocation.getCurrentPosition(
-        function (pos) { callback(pos.coords.latitude, pos.coords.longitude); },
+        function (pos) { gpsAccuracyShow(pos.coords.accuracy); callback(pos.coords.latitude, pos.coords.longitude); },
         function () { urShowToast('No se pudo obtener tu ubicación'); },
         { enableHighAccuracy: true, timeout: 10000 }
     );
@@ -2582,6 +2582,26 @@ function navMeasuredSpeed() {
 
 // ---------- UI ----------
 
+// GPS accuracy readout (display only — never used by the filter or routing).
+// Shows the raw accuracy the device reports for the most recent position, in every
+// .gps-acc element (navigation bar + route planner). Colour: ≤30 m green, ≤50 m orange,
+// above red. Shown rounded up, so a reading the 30 m gate rejects never shows as "30 m".
+var _gpsLastAccuracy = null;
+function gpsAccuracyShow(acc) {
+    if (typeof acc !== 'number' || !isFinite(acc)) return;
+    _gpsLastAccuracy = acc;
+    var cls = acc <= 30 ? 'acc-good' : (acc <= 50 ? 'acc-mid' : 'acc-bad');
+    var text = 'Precisión ' + Math.ceil(acc) + ' m';
+    var els = document.querySelectorAll('.gps-acc');
+    for (var i = 0; i < els.length; i++) {
+        els[i].textContent = text;
+        els[i].classList.remove('acc-good', 'acc-mid', 'acc-bad');
+        els[i].classList.add(cls);
+        els[i].style.display = '';
+    }
+}
+window.gpsAccuracyShow = gpsAccuracyShow;
+
 function navSetStatus(text, warn) {
     var el = document.getElementById('nav-status');
     el.textContent = text;
@@ -2708,6 +2728,7 @@ function navLogRejected(now, force) {
 function navOnPosition(pos) {
     if (!_nav || !_nav.active) return;
     var now = Date.now();
+    if (pos && pos.coords) gpsAccuracyShow(pos.coords.accuracy); // raw, before filtering (rejected fixes too)
     var p = navFilterFix(pos, now); // filtered position: progress, off-route, bearing
     if (!p) return;
     _nav.lastFix = { p: p, t: now };

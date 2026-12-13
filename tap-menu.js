@@ -154,6 +154,7 @@ function tapPlanRouteTo(latlng, label) {
     if (!navigator.geolocation) { noLocation(); return; }
     fromInput.value = 'Localizando...';
     navigator.geolocation.getCurrentPosition(function (pos) {
+        if (typeof gpsAccuracyShow === 'function') gpsAccuracyShow(pos.coords.accuracy);
         routeFromCoords = [pos.coords.latitude, pos.coords.longitude];
         fromInput.value = 'Mi ubicación';
     }, noLocation, { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 });
