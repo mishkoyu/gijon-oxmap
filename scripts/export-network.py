@@ -10,7 +10,10 @@ Run by hand from the repo root, then commit the output:
 Writes:
     data/network/streets.geojson   highway=residential|tertiary|unclassified|living_street|pedestrian|service
     data/network/footways.geojson  highway=footway|path|cycleway
-    data/network/manifest.json     export date, feature counts, bbox
+    data/network/manifest.json     export date, feature counts, bbox, tags kept
+
+Properties: osm_id + KEEP_TAGS (null when missing) + DIRECTION_TAGS (only when
+present: oneway:bicycle, junction, cycleway[:left|:right|:both][:oneway]).
 
 If a request fails it is retried up to 3 times with backoff. If the whole
 bbox still fails, it is split into 4 tiles and the results are merged
@@ -41,6 +44,15 @@ CATEGORIES = {
 }
 
 KEEP_TAGS = ["highway", "name", "oneway", "lanes", "maxspeed", "access", "bicycle"]
+
+# Direction tags for bikes: legal contraflow (oneway:bicycle=no, cycleway*=opposite /
+# opposite_lane / opposite_track, cycleway:*:oneway=-1) and roundabouts (one-way by
+# default). Written only when present, so the files don't grow by a null per tag.
+DIRECTION_TAGS = [
+    "oneway:bicycle", "junction",
+    "cycleway", "cycleway:left", "cycleway:right", "cycleway:both",
+    "cycleway:left:oneway", "cycleway:right:oneway", "cycleway:both:oneway",
+]
 
 MAX_RETRIES = 3
 REQUEST_TIMEOUT_S = 200  # client-side; the Overpass [timeout] is 180
@@ -120,6 +132,9 @@ def to_feature(el):
     props = {"osm_id": el["id"]}
     for key in KEEP_TAGS:
         props[key] = tags.get(key)
+    for key in DIRECTION_TAGS:
+        if key in tags:
+            props[key] = tags[key]
     return {
         "type": "Feature",
         "properties": props,
@@ -150,6 +165,7 @@ def main():
         "source": "OpenStreetMap via Overpass API (" + OVERPASS_URL + ")",
         "license": "© OpenStreetMap contributors, ODbL",
         "bbox": BBOX,
+        "tags": KEEP_TAGS + DIRECTION_TAGS,
         "files": {},
     }
 
