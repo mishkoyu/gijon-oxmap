@@ -542,8 +542,15 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
 
     - 101 segments (8.2 km) are matched to a main road.
     - Avenida de la Costa and Avenida de José Manuel Palacio are dual carriageways with a ciclocarril on each side. Each lane now follows its own carriageway. v0.14 had set the westbound José Manuel Palacio lane against its traffic, from a nearby residential part of the same street, and set the Avenida de la Costa lanes from side streets (Plaza de Europa, La Acerona, Parking Begoña).
-- ngraph keeps one link per `from→to`. When layers share a segment, the layer added **last** wins. The order is bike → footways → streets, the same as the old bike → residential order.
-- OSM `highway=cycleway` is in footways, so it is typed `pedestrian` and not counted as protected in the safety score.
+- **Shared segments keep the cheaper link (v0.16).** ngraph keeps one link per `from→to`, and a second `addLink()` replaces its data. Before v0.16, a shared segment therefore took the data of whichever layer was loaded last (order: bike → footways → streets).
+  - `addLinkKeepCheaper()` inside `safeRoutingBuildGraph()` now compares the costs (weight × distance) of the existing and the new link, and keeps the cheaper link's whole data object: type, name, `ciclocarril` and `contraflow` stay together, and nothing is merged. On a tie, the link already there stays.
+  - Each direction is its own link, so a direction exists only if some layer made it legal. Examples:
+    - A one-way bike link that coincides with a two-way footway keeps the footway's reverse link, which is legal on foot.
+    - A one-way lane with no footway gets no reverse link.
+  - The result no longer depends on the order the layers are loaded in, except for ties within one weight.
+  - Console: "Link merge: N links added by more than one layer, cheaper link kept on M, type changed on K (vs last-loaded: …)". The stats are in `window.safeRoutingLinkMerge`.
+  - **Dec 2026 data:** 7,359 shared links, the cheaper link kept on 6,864, and a type change on 6,742 (pedestrian→bike 6,514, residential→bike 108, residential→pedestrian 120). All 3,441 segments of `cycling-lanes.geojson` are now `bike`; before, only 132 were.
+- OSM `highway=cycleway` ways are also in `footways.geojson`, as `pedestrian`. Where the same way is in `cycling-lanes.geojson` (254 of its 268 ways), the bike link wins. Cycleways that exist only in footways stay `pedestrian` and don't count as protected.
 
 **Connectivity diagnostic:** `safeRoutingComputeComponents()` runs after the build (BFS, ignoring direction). It logs the component count, the largest component's share, and the 5 smallest components with a sample lat/lon. The result is on `window.safeRoutingComponents` (`components` sorted largest first with `sample: [lat, lon]`, and `componentOf[nodeId]`).
 
@@ -572,7 +579,11 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
 - `window.safeRoutingComponents`: after transfers
 - `window.safeRoutingComponentsBeforeTransfers`: `{count, largestPercent}`
 
-**Status (Dec 2026 export):**
+**Status since v0.16:** the OSM lane nodes are now bike nodes (6,879, was 3,600), so the transfer step gives them transfers too.
+- 8,130 transfers (bike→street 2,430, bike→footway 5,700), with 2,172 bike nodes getting none.
+- 102 components, largest 98.5%.
+
+**Status before v0.16 (Dec 2026 export):**
 - 4,007 transfers (bike→street 741, bike→footway 3,266), all 25 m or shorter
 - 1,095 of 3,600 bike nodes got no transfer, mostly because they were already within 2 edges of a candidate or had nothing within 25 m
 - 112 components (was 131); largest **98.4%** (was 97.1%), so the 99% target is not reached yet
@@ -941,6 +952,98 @@ The diagnosis below is kept as it was written.
 
 **Source data vs our code:** for this case, no source-data error was found. Causes 1, 3 and 4 are in our code. Cause 2 is our two-way assumption on a dataset with no direction field.
 
+### 9. Dedicated-lane routing investigation (Dec 2026) — diagnosis only, nothing changed
+**Status (v0.16):** cause A is fixed: shared segments now keep the cheaper link (section 10). Causes B (pavement weight 2), C (cos(lat)) and D (lane-file gaps) are unchanged. With fix A alone, the stand-in trip takes the El Llano lane (2.34 km, 34% safe), not the seafront lanes, as predicted below. The diagnosis below is kept as written.
+**Symptom:** a safe route from L'Arena to El Llano / Parque de los Pericones used streets and pavements (orange) with only a short green stretch. The blue "Carriles Bici Oficiales" layer shows a lane path almost the whole way.
+
+**Test points:** no coordinates were given, so these stand in:
+- Start: 43.5405,-5.6555, L'Arena by Calle Ezcurdia, ~50 m from the Muro lane.
+- Destination: 43.5255,-5.6625, where the Avenida de El Llano lane meets the Parque de los Pericones lane.
+
+All figures are from headless Chrome on the current data (v0.15 code, with main roads).
+
+**Route chosen today:** 2.27 km, 0% safe, no dismounts. It runs 2,232 m on pavements (`pedestrian`) and 35 m on a street, through Calle Uría, Celestino Junquera, Cabrales, Hermanos Felgueroso and Calle Morón.
+
+**Lane path on the map:** Muro → Rotonda del Piles → Av. de Castilla → General Suárez Valdés → El Coto–Viesques → Juan Botas → Parque de los Pericones. It is 3.83 km, of which 3.72 km is on `cycling-lanes.geojson` ways.
+
+**1. Snapping: not a cause here.**
+
+| Point | Snapped node | Distance | Edge types at node | Component |
+|---|---|---|---|---|
+| Start | 81679 @ 43.54062,-5.65530 | 21 m | residential | main (85,204 nodes) |
+| Destination | 10655 @ 43.52547,-5.66259 | 8 m | pedestrian | main |
+
+- In both cases the nearest node by true metres is the same node.
+- `safeRoutingSnapToNode()` (`map.js` L1896–1919) compares raw degrees (`dlat² + dlon²`, L1908), with no cos(lat), so east–west offsets count 1.38× too little.
+- There is no cap: beyond ~1.1 km it only logs a warning (L1915).
+- It picks from every node, small components included.
+
+**2. Connectivity: not a cause.**
+- Every node on the lane path is in the main component.
+- Of its 231 lane nodes, 227 have no dismount (transfer) edge. They don't need one: they are OSM nodes already shared with the footway network. 155 of them are mid-lane vertices whose only links are the lane itself, which is normal.
+- `safeRoutingAddTransfers()` (L3640) classes nodes from the link data it reads. Overwritten lane nodes (cause A) therefore count as footway nodes and never get transfers. This doesn't matter here.
+
+**3. Cost comparison.** Weights: bike 1, pedestrian 2, residential 3, dismount 4 plus a 100 m penalty. Cost is weight × the edge's graph distance.
+
+| Path | Length | Cost as the graph charges now | Cost if lanes were weight 1 |
+|---|---|---|---|
+| Chosen route | 2.27 km | **5,011** (pedestrian 4,875 + residential 136) | 4,955 |
+| All-lane path | 3.83 km | **9,352** (lanes charged as pedestrian w2: 9,076; street 244; bike w1 only 32) | **4,848** |
+
+- Today the all-lane path costs 1.9× the chosen route, so A* is right to reject it.
+- With lanes at weight 1 it would be cheaper than today's route. But A* would then pick a third route, 2.34 km at cost 4,322, using 851 m of the El Llano lane (34% safe), not the seafront path (see cause B).
+
+**Ranked causes:**
+- **A. Footways overwrite the lanes in the graph (the main cause).**
+  - **Where:** `safeRoutingBuildGraph()` (`map.js` L3475; `addLink` at L3547), with the layer order in `initSafeRouting()` (L3786–3788: bike, then footways, then streets).
+  - **Why it happens:** ngraph.graph 20.0.1 `createSingleLink()` reuses an existing from→to link and **replaces its `data`**. OSM cycleways are in both `cycling-lanes.geojson` and `footways.geojson`, with identical vertices.
+  - **Scale:** 254 of 268 lane ways are in both files. 3,309 of 3,441 lane segments (58.7 km) are now `pedestrian`, weight 2. Only 132 segments keep `bike`, weight 1.
+  - **Effects:**
+    - A* sees the lanes as pavements.
+    - `safeRoutingScorePath()` (L1989, L2007), via `safeRoutingLinkBetween()` (L2114), draws them orange and counts them as unprotected.
+    - The steps call unnamed lanes "el camino peatonal".
+  - The note "one link per from→to, layer added last wins" (section 10) was true, but its effect on the lane file had not been checked.
+- **B. Pavements are only 2× the lane weight.**
+  - Pavements (weight 2) are the cheap alternative everywhere, so a lane detour has to be less than ~2× the pavement length to win.
+  - **Experiment** (lanes forced to weight 1, data not changed):
+
+    | Pavement weight | This trip | Seafront lane path? |
+    |---|---|---|
+    | 2 | 2.34 km, 34% safe | no |
+    | 2.5 | 3.66 km, 96% safe | yes (Muro → Suárez Valdés → El Coto–Viesques → Juan Botas → Pericones, 0 dismounts) |
+    | 3 | 3.66 km, 96% safe | yes |
+
+- **C. Edge distance ignores cos(lat)** (L3537). East–west edges cost 1.38× too much, and the Muro and Pericones lanes run mostly east–west. This contributes, but it does not decide this trip.
+- **D. Gaps in the lane file.**
+  - The lane file splits into 24 separate pieces, and 33 lane ends stop within 15 m of another lane without sharing a node. They are mostly road crossings mapped only as footways.
+  - On this path there is one gap, 22 m at Rotonda del Piles (43.53993,-5.64461 → 43.53973,-5.64462). The graph bridges it with a `highway=pedestrian` street edge.
+  - The build drops nothing: all 268 lane features are loaded, all LineString. The map layer draws the same file.
+  - Not a cause of this symptom.
+
+**Ruled out:**
+- **One-way:** the lane path is found with `oriented: true`, and its ways are two-way or `oneway=no`.
+- **Contraflow:** not involved.
+- **GPS:** the planner passes `routeFromCoords` straight to `calculateSafeRoute()` (L1570); navigation is not involved.
+- **Caps:** there is no step, iteration or distance cap, in either `calculateSafeRoute()` or ngraph.path A*.
+
+**Proposed fixes (not applied):**
+- **A.** When a from→to link already exists, keep the cheaper data, so that bike data wins over footway or street data, instead of whichever layer was added last. Reordering the layers to bike-last would also work, but the explicit rule is clearer. Also count these nodes as bike nodes for transfers.
+- **B.** Raise the pavement weight to about 2.5–3, since cycling on pavements is generally not allowed. Alternatively, treat long pavement stretches as walking. This is a policy decision.
+- **C.** Multiply the east–west component by cos(lat) in the edge distance, and in the snap.
+- **D.** Optionally, add the crossing ways that join lane ends to the bike layer.
+
+**Effect on the 55-route random test** (same 60 centre pairs, routes found before and after):
+
+| Fix | Routes changed | Average safe % | Average length |
+|---|---|---|---|
+| A alone | **46 of 55** | 24.6 → 59.3 | +5.3% |
+| A + B (pavement weight 2.5) | 52 | 63.6 | +8.7% |
+| A + B (pavement weight 3) | 54 | 67.9 | +11.9% |
+| C alone | 32 | 21.5 | −0.8% |
+| A + C | 50 | 59.1 | +6.0% |
+
+**Fix A changes the most routes on its own** and is a bug fix, not a policy change. B is what makes this particular trip take the seafront lanes.
+
 ---
 
 ## Investigated & Abandoned
@@ -1156,6 +1259,60 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
   No new console errors on load or on start; the only ones are the localhost CORS and favicon errors seen before.
 
+**v0.16 - Shared Segments Keep the Cheaper Link (December 2026)**
+- **The bug:** when two layers added a link between the same two nodes, the layer loaded last won. Footways overwrote 3,309 of the 3,441 lane segments, which were routed as pavements (weight 2) and drawn orange.
+- **The fix:** `safeRoutingBuildGraph()` now keeps the cheaper link with its own type, name, direction and flags (section 10). Weights, one-way rules, snapping, distances and navigation are unchanged.
+- **Tests (headless Chrome, same data, v0.15 code → v0.16):**
+
+  | Measure | v0.15 | v0.16 |
+  |---|---|---|
+  | Graph nodes | 86,629 | 86,629 |
+  | Links from the layers | 184,513 | 184,513 |
+  | Links including transfers | 192,527 | 200,773 |
+  | Transfers | 4,007 | 8,130 |
+  | Components / largest | 112 / 98.4% | 102 / 98.5% |
+  | Contraflow links | 27 | 27 |
+  | Ciclocarril links | 174 | 174 |
+  | Routes found (of the 55 found in v0.15) | 55 | 55, plus 1 more (route 2) |
+  | Routes changed | | **49** |
+  | Average safe % | 24.6 | **62.3** |
+  | Average length | | **+3.1%** (−33.7% to +37.8%) |
+  | Wrong-way on streets / segregated lanes | 0 / 0 m | 0 / 0 m |
+  | Ciclocarril against the flow | 99 m | 80 m |
+  | Overrides used against the OSM arrow (by design) | 20 m | 94 m |
+
+  - The link count including transfers **rises** because of the transfers. The layers' own link count is unchanged.
+- **Why routes changed:**
+  - **The lane relabelling alone** (tested with the new transfers removed): 46 routes changed, average safe % 59.2, length +5.4%. This matches the investigation's prediction exactly.
+  - **The extra transfers:** they change 3 more routes (5, 8 and 53, each adding one new dismount: safe 0→77%, 62→72% and 0→50%) and shift 19 routes slightly. They also shorten routes on average, which is why the overall length change is +3.1% rather than +5.4%.
+  - **The 120 residential→pedestrian merges** (street segments shared with a footway) change no route.
+  - No route's safe % went down.
+- **Stand-in trip** (43.5405,-5.6555 → 43.5255,-5.6625):
+  - It went from 2.27 km at 0% safe to **2.34 km at 34% safe**, on the El Llano lane: "Sigue por Carril bici Avenida de El Llano, 750 m" → Gaspar García Laviana → Parque de Los Pericones. The first five steps are unchanged (Calle Caridad, Marqués de Casa Valdés, Ruíz Gómez, Uría).
+  - **Map colours:** before, one orange line of 2,265 m. Now 825 m green plus 1,480 m orange.
+  - The seafront lane path still loses at pavement weight 2 (cause B).
+- **Named cases:**
+  - Fombica, Emilio Tuya, and Ventura ↔ Melquíades in both directions are unchanged. Emilio Tuya still has the 1 m oracle artefact.
+  - All 10 city trips changed, and every one found a route:
+
+    | Trip | v0.15 | v0.16 |
+    |---|---|---|
+    | 1 | 10.86 km, 55% | 11.44 km, 80% |
+    | 2 | 7.09 km, 35% | 8.03 km, 78% |
+    | 3 | 6.10 km, 24% | 6.68 km, 79% |
+    | 4 | 7.16 km, 62% | 7.72 km, 88% |
+    | 5 | 6.36 km, 32% | 6.09 km, 88% |
+    | 6 | 4.12 km, 54% | 4.10 km, 56% |
+    | 7 | 6.09 km, 41% | 7.46 km, 91% |
+    | 8 | 6.90 km, 19% | 6.93 km, 91% |
+    | 9 | 4.28 km, 34% | 4.90 km, 95% |
+    | 10 | 5.13 km, 34% | 4.36 km, 93% |
+
+- **One-way checks:**
+  - The José Manuel Palacio ways stay forward-only, with no reverse link.
+  - Sanz Crespo, the unnamed cycleway and the cycleway roundabout (the overrides) are now bike in both directions; before, they were mostly pedestrian.
+- **Console:** no new errors. On load the only error is the localhost favicon 404. Later come the GraphHopper 401 (placeholder key) and "No safe route found" for the random pairs that have no route.
+
 **v0.15 - Main Roads for Ciclocarril Matching + Segregated-Lane Overrides (December 2026)**
 - Three OSM one-way segregated ways are routed two-way through `SAFE_ROUTING_TWO_WAY_OVERRIDES` (section 10).
 - `scripts/export-network.py` can write `data/network/main-roads.geojson` (`--only main-roads`). `map.js` uses it only to match ciclocarriles, and if it is missing it warns once and falls back to streets.
@@ -1235,4 +1392,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.15)*
+*Last updated: December 2026 (v0.16)*

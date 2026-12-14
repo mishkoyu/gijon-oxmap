@@ -3502,6 +3502,24 @@ function safeRoutingBuildGraph(layers) {
     var graph = graphFactory();
     var overridesApplied = [];
 
+    // ngraph keeps one link per from→to and a second addLink() replaces its data, so a shared
+    // segment used to take whichever layer was loaded last (footways overwrote 3,309 lane
+    // segments). Instead, keep the cheaper link (weight × distance) with its whole data object:
+    // type, name, ciclocarril and contraflow flags stay together, nothing is merged. Each
+    // direction is a separate link, so a direction only exists if some layer made it legal.
+    // On a tie the link already there stays.
+    var merge = { shared: 0, cheaperKept: 0, lastType: {} };
+    function addLinkKeepCheaper(fromId, toId, data) {
+        var existing = graph.getLink(fromId, toId);
+        if (!existing) { graph.addLink(fromId, toId, data); return; }
+        merge.shared++;
+        merge.lastType[fromId + '>' + toId] = data.type; // what "last loaded wins" would have kept
+        var oldCost = existing.data.weight * existing.data.distance;
+        var newCost = data.weight * data.distance;
+        if (newCost !== oldCost) merge.cheaperKept++;
+        if (newCost < oldCost) graph.addLink(fromId, toId, data);
+    }
+
     function processFeatures(features, edgeType, weight) {
         features.forEach(function (f) {
             var geom = f.geometry;
@@ -3544,8 +3562,8 @@ function safeRoutingBuildGraph(layers) {
 
                     // A* runs oriented: a link only exists in the directions that are legal to ride.
                     // The against-arrow link of a legal bike contraflow carries contraflow: true.
-                    if (dir.forward) graph.addLink(from.id, to.id, dir.contraflow === 'forward' ? Object.assign({ contraflow: true }, edgeData) : edgeData);
-                    if (dir.reverse) graph.addLink(to.id, from.id, dir.contraflow === 'reverse' ? Object.assign({ contraflow: true }, edgeData) : edgeData);
+                    if (dir.forward) addLinkKeepCheaper(from.id, to.id, dir.contraflow === 'forward' ? Object.assign({ contraflow: true }, edgeData) : edgeData);
+                    if (dir.reverse) addLinkKeepCheaper(to.id, from.id, dir.contraflow === 'reverse' ? Object.assign({ contraflow: true }, edgeData) : edgeData);
                 }
             });
         });
@@ -3556,6 +3574,20 @@ function safeRoutingBuildGraph(layers) {
     });
 
     console.log('✓ Graph built: ' + graph.getNodesCount() + ' nodes, ' + graph.getLinksCount() + ' edges');
+
+    var typeChanged = 0, changes = {};
+    Object.keys(merge.lastType).forEach(function (key) {
+        var ids = key.split('>');
+        var kept = graph.getLink(+ids[0], +ids[1]).data.type;
+        if (kept === merge.lastType[key]) return;
+        typeChanged++;
+        var k = merge.lastType[key] + '→' + kept;
+        changes[k] = (changes[k] || 0) + 1;
+    });
+    console.log('Link merge: ' + merge.shared + ' links added by more than one layer, cheaper link kept on '
+        + merge.cheaperKept + ', type changed on ' + typeChanged + ' (vs last-loaded: '
+        + (Object.keys(changes).map(function (k) { return k + ' ' + changes[k]; }).join(', ') || 'none') + ')');
+    window.safeRoutingLinkMerge = { shared: merge.shared, cheaperKept: merge.cheaperKept, typeChanged: typeChanged, changes: changes };
     var overrideIds = Object.keys(SAFE_ROUTING_TWO_WAY_OVERRIDES);
     var missing = overrideIds.filter(function (id) { return overridesApplied.indexOf(id) < 0; });
     console.log('Two-way overrides applied: ' + overridesApplied.length + ' of ' + overrideIds.length
