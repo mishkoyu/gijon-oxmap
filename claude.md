@@ -469,7 +469,7 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
 - **Main roads, matching only (v0.15):** `data/network/main-roads.geojson` holds highway=trunk, primary and secondary, with their `_link` variants. It keeps only `osm_id`, `highway`, `name` and `oneway` (`MAIN_ROAD_TAGS`), plus the direction tags.
   - `map.js` uses it only to give ciclocarriles their direction. It is never added to the graph, the node map or a route search.
   - `python scripts/export-network.py --only main-roads` fetches and writes just this file, leaving `streets.geojson` and `footways.geojson` alone. The manifest keeps the other files' entries and its `exported_at`, and records the new file with its own `exported_at`, `tags` and `use`. A plain run writes all three files.
-  - **Status (2026-12-14):** not exported yet, because Overpass was down. Until it exists, the page logs one warning and matches ciclocarriles against streets only.
+  - **Exported 2026-12-14** (`exported_at` 2026-12-14T11:35:03Z): 882 ways (trunk 219, trunk_link 58, primary 292, primary_link 8, secondary 303, secondary_link 2), 254 KB. If the file is missing, the page logs one warning and matches ciclocarriles against streets only.
 
 **Loading (`map.js`, section "SAFE ROUTING — Phase 1/2"):** `safeRoutingLoadResidential()` loads streets, `safeRoutingLoadPedestrian()` loads footways, and `safeRoutingLoadManifest()` logs the export date and counts. Bike infrastructure still comes from `routeLoadBikeInfra()` (`data/cycling-lanes.geojson`, `red-de-sendas-ciclables`, `red-de-ciclocarriles`).
 

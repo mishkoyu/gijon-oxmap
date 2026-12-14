@@ -47,6 +47,34 @@
         "cycleway"
       ],
       "tiled": false
+    },
+    "main-roads.geojson": {
+      "features": 882,
+      "highway": [
+        "trunk",
+        "trunk_link",
+        "primary",
+        "primary_link",
+        "secondary",
+        "secondary_link"
+      ],
+      "tiled": false,
+      "tags": [
+        "highway",
+        "name",
+        "oneway",
+        "oneway:bicycle",
+        "junction",
+        "cycleway",
+        "cycleway:left",
+        "cycleway:right",
+        "cycleway:both",
+        "cycleway:left:oneway",
+        "cycleway:right:oneway",
+        "cycleway:both:oneway"
+      ],
+      "use": "matching only (ciclocarril direction), not routed on",
+      "exported_at": "2026-12-14T11:35:03Z"
     }
   }
 }
