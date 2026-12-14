@@ -1455,16 +1455,61 @@ function routeTogglePanel(show) {
     }
 }
 
+// "Mi ubicación": watch for up to ROUTE_LOC_WAIT_MS for a fix of ROUTE_LOC_GOOD_M or better.
+// If none arrives, use the most accurate fix seen and say the start point may be approximate.
+var ROUTE_LOC_GOOD_M = 50;
+var ROUTE_LOC_WAIT_MS = 8000;
+var _routeLocWatch = null;
+
+function routeFromNote(text) {
+    var el = document.getElementById('route-from-note');
+    if (!el) return;
+    el.textContent = text || '';
+    el.style.display = text ? '' : 'none';
+}
+
 function routeGetUserLocation(callback) {
     if (!navigator.geolocation) {
         urShowToast('Tu navegador no soporta geolocalización');
         return;
     }
-    navigator.geolocation.getCurrentPosition(
-        function (pos) { gpsAccuracyShow(pos.coords.accuracy); callback(pos.coords.latitude, pos.coords.longitude); },
-        function () { urShowToast('No se pudo obtener tu ubicación'); },
-        { enableHighAccuracy: true, timeout: 10000 }
-    );
+    routeFromNote(null);
+    if (_routeLocWatch) { // a new request replaces one still waiting
+        _routeLocWatch.done = true;
+        if (_routeLocWatch.id !== null) navigator.geolocation.clearWatch(_routeLocWatch.id);
+        clearTimeout(_routeLocWatch.timer);
+    }
+    var w = { id: null, timer: null, best: null, done: false };
+    _routeLocWatch = w;
+
+    function finish(fix) {
+        if (w.done) return;
+        w.done = true;
+        if (w.id !== null) navigator.geolocation.clearWatch(w.id);
+        clearTimeout(w.timer);
+        if (_routeLocWatch === w) _routeLocWatch = null;
+        if (!fix) { urShowToast('No se pudo obtener tu ubicación'); return; }
+        if (fix.acc > ROUTE_LOC_GOOD_M) {
+            routeFromNote('El punto de partida puede ser aproximado (precisión ' + Math.ceil(fix.acc) + ' m)');
+            console.log('Mi ubicación: no fix ≤ ' + ROUTE_LOC_GOOD_M + ' m in ' + (ROUTE_LOC_WAIT_MS / 1000)
+                + ' s, using the best one (accuracy ' + Math.ceil(fix.acc) + ' m)');
+        }
+        callback(fix.lat, fix.lon);
+    }
+
+    w.id = navigator.geolocation.watchPosition(function (pos) {
+        if (w.done) return;
+        var c = pos.coords;
+        gpsAccuracyShow(c.accuracy);
+        var acc = (typeof c.accuracy === 'number' && isFinite(c.accuracy)) ? c.accuracy : 0;
+        var fix = { lat: c.latitude, lon: c.longitude, acc: acc };
+        if (!w.best || fix.acc < w.best.acc) w.best = fix;
+        if (fix.acc <= ROUTE_LOC_GOOD_M) finish(fix);
+    }, function (err) {
+        if (err && err.code === 1) finish(null); // permission denied; otherwise keep waiting for the timer
+    }, { enableHighAccuracy: true, maximumAge: 0, timeout: ROUTE_LOC_WAIT_MS });
+
+    w.timer = setTimeout(function () { finish(w.best); }, ROUTE_LOC_WAIT_MS);
 }
 
 function routeSetupDropdown(inputId, dropdownId, onSelect) {
@@ -2311,6 +2356,7 @@ function routeClearAll() {
     _routeBothResults = null;
     document.getElementById('route-from-input').value = '';
     document.getElementById('route-to-input').value = '';
+    routeFromNote(null);
     document.getElementById('route-comparison').style.display = 'none';
 }
 
@@ -2356,6 +2402,7 @@ function routeDirectionsTo(lat, lng, name) {
     // From: autocomplete
     routeSetupDropdown('route-from-input', 'route-from-dropdown', function (lat, lng, name) {
         routeFromCoords = [lat, lng];
+        routeFromNote(null);
         document.getElementById('route-from-input').value = name;
     });
 
@@ -2432,6 +2479,11 @@ var NAV_MOVING_KMH = 2;            // GPS speed above this unfreezes
 var NAV_UNFREEZE_MIN_M = 15;       // ...or smoothed position further than max(this, k × accuracy) from the anchor
 var NAV_UNFREEZE_ACC_MULT = 3;
 var NAV_DISPLAY_SNAP_M = 15;       // marker drawn on the route when this close to it
+// Weak-signal start: until the first fix is accepted, fixes up to NAV_START_MAX_ACCURACY_M are
+// remembered; if nothing within NAV_MAX_ACCURACY_M arrives in NAV_START_WAIT_MS, navigation
+// starts from the most accurate one seen. After that the normal 30 m gate applies.
+var NAV_START_MAX_ACCURACY_M = 100;
+var NAV_START_WAIT_MS = 8000;
 
 window.navigationState = { active: false, routeType: null, destination: null };
 var _nav = null;           // internal state while navigating
@@ -2668,11 +2720,12 @@ document.addEventListener('visibilitychange', function () {
 
 // GPS filter: reject inaccurate fixes and impossible jumps, smooth lat/lon,
 // freeze while stopped. Returns the filtered [lon, lat], or null if rejected.
-function navFilterFix(pos, now) {
+// maxAcc overrides the accuracy gate (only used for the weak-signal start fix).
+function navFilterFix(pos, now, maxAcc) {
     var c = pos.coords, f = _nav.filter;
     var raw = [c.longitude, c.latitude];
 
-    if (typeof c.accuracy === 'number' && c.accuracy > NAV_MAX_ACCURACY_M) {
+    if (typeof c.accuracy === 'number' && c.accuracy > (maxAcc || NAV_MAX_ACCURACY_M)) {
         f.rejAccuracy++; f.totalRejected++;
         return null; // keep the last good fix
     }
@@ -2734,8 +2787,56 @@ function navOnPosition(pos) {
     if (!_nav || !_nav.active) return;
     var now = Date.now();
     if (pos && pos.coords) gpsAccuracyShow(pos.coords.accuracy); // raw, before filtering (rejected fixes too)
+    var acc = (pos && pos.coords && typeof pos.coords.accuracy === 'number' && isFinite(pos.coords.accuracy))
+        ? pos.coords.accuracy : null;
+
+    if (!_nav.lastFix && acc !== null && acc > NAV_MAX_ACCURACY_M) {
+        // No fix accepted yet and this one is too weak for the normal gate
+        var f = _nav.filter;
+        if (acc <= NAV_START_MAX_ACCURACY_M && (!f.startBest || acc < f.startBest.coords.accuracy)) {
+            var c = pos.coords; // copy: the device may reuse the object
+            f.startBest = { coords: { latitude: c.latitude, longitude: c.longitude, accuracy: c.accuracy,
+                                      speed: c.speed, heading: c.heading } };
+        }
+        if (f.startBest && now - _nav.startedAt >= NAV_START_WAIT_MS) { navStartWeak(now); return; }
+        f.rejAccuracy++; f.totalRejected++; // still waiting (shown as "Señal GPS débil…")
+        return;
+    }
+
+    if (_nav.weakStart && acc !== null) {
+        if (acc <= NAV_MAX_ACCURACY_M) {
+            // First good fix after a weak start: drop the weak position instead of smoothing
+            // towards it or treating the correction as an impossible jump
+            _nav.weakStart = false;
+            var fl = _nav.filter;
+            fl.lastRaw = null; fl.smoothed = null; fl.anchor = null; fl.stoppedSince = null; fl.jumpStreak = 0;
+            console.log('GPS: first fix ≤ ' + NAV_MAX_ACCURACY_M + ' m after a weak start (accuracy '
+                + Math.ceil(acc) + ' m, ' + ((now - _nav.startedAt) / 1000).toFixed(1) + ' s after start)');
+        } else {
+            _nav.weakAcc = acc; // shown in the status; the 30 m gate below still rejects it
+        }
+    }
+
     var p = navFilterFix(pos, now); // filtered position: progress, off-route, bearing
     if (!p) return;
+    navUseFix(pos, p, now);
+}
+
+// Start navigation from the most accurate fix seen (≤ NAV_START_MAX_ACCURACY_M) when no fix within
+// NAV_MAX_ACCURACY_M has arrived after NAV_START_WAIT_MS. Called from navOnPosition and navTick.
+function navStartWeak(now) {
+    var best = _nav.filter.startBest;
+    var p = navFilterFix(best, now, NAV_START_MAX_ACCURACY_M);
+    if (!p) return;
+    _nav.filter.startBest = null;
+    _nav.weakStart = true;
+    _nav.weakAcc = (typeof _gpsLastAccuracy === 'number') ? _gpsLastAccuracy : best.coords.accuracy;
+    console.log('▶ Navigation started on a weak GPS fix: accuracy ' + Math.ceil(best.coords.accuracy)
+        + ' m, ' + ((now - _nav.startedAt) / 1000).toFixed(1) + ' s after pressing start');
+    navUseFix(best, p, now);
+}
+
+function navUseFix(pos, p, now) {
     _nav.lastFix = { p: p, t: now };
 
     _nav.history.push({ p: p, t: now });
@@ -2892,6 +2993,7 @@ function navEvaluate(now) {
     }
     if (now >= _nav.statusHoldUntil) {
         if (_nav.offSince && now - _nav.offSince >= NAV_OFF_ROUTE_MS) navSetStatus('Fuera de ruta', true);
+        else if (_nav.weakStart) navSetStatus('Señal GPS débil, precisión ' + Math.ceil(_nav.weakAcc) + ' m', true);
         else navSetStatus('Navegando', false);
     }
 }
@@ -2900,6 +3002,9 @@ function navTick() {
     if (!_nav || !_nav.active) return;
     var now = Date.now();
     navLogRejected(now, false);
+    if (!_nav.lastFix && _nav.filter.startBest && now - _nav.startedAt >= NAV_START_WAIT_MS) {
+        navStartWeak(now); // weak fixes arrived earlier but none since the wait ended
+    }
     if (!_nav.lastFix) {
         if (now - _nav.startedAt > NAV_GPS_WAIT_MS) {
             var weak = _nav.filter.totalRejected > 0;
@@ -3014,7 +3119,8 @@ function navBegin() {
         offSince: null, lastRecalcAt: 0, recalculating: false, statusHoldUntil: 0,
         followPausedUntil: 0,
         filter: { lastRaw: null, smoothed: null, anchor: null, stoppedSince: null, frozen: false, jumpStreak: 0,
-                  rejAccuracy: 0, rejJump: 0, totalRejected: 0, logAt: Date.now() },
+                  rejAccuracy: 0, rejJump: 0, totalRejected: 0, logAt: Date.now(), startBest: null },
+        weakStart: false, weakAcc: null,
         displayP: null,
         headingUp: true, heading: null, headingAnchor: null, hasCentred: false, selfZoom: false,
         userMarker: null, doneLine: null, wakeLock: null,

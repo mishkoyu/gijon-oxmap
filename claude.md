@@ -396,6 +396,17 @@ DELETE /api/reimaginacion-variants/{id}/delete-with-token/  Soft delete (anonymo
    - Constants: `NAV_STOPPED_KMH`, `NAV_STOPPED_MS` (2000), `NAV_MOVING_KMH`, `NAV_UNFREEZE_MIN_M`, `NAV_UNFREEZE_ACC_MULT`.
 4. The marker (`_nav.displayP`) is drawn on the nearest route point when the smoothed position is within 15 m of the route. Otherwise it uses the smoothed position. `_nav.lastFix.p` stays the smoothed, unsnapped position, which drives the off-route check and recalculation origin.
 5. The heading anchor bearing uses the filtered position, keeping the 5 m minimum and 3° threshold. GPS `coords.heading` above 2 km/h is still source 1.
+- **Weak-signal start (v0.13)**, which only applies until the first fix is accepted (`navOnPosition()` / `navStartWeak()`):
+  - Fixes of 30 m or better start navigation at once, as before.
+  - Fixes of 30–100 m (`NAV_START_MAX_ACCURACY_M`) are not used straight away, but the most accurate one is kept (`_nav.filter.startBest`). If no fix of 30 m or better has arrived after 8 s (`NAV_START_WAIT_MS`), navigation starts from that best fix. `navTick()` also does this, in case no new fix arrives after 8 s. Fixes worse than 100 m never start navigation, so the old "Buscando GPS…" / "Señal GPS débil…" wait remains.
+  - After the start, the 30 m gate applies to every fix, as before. The weak-start fix is passed through `navFilterFix(pos, now, maxAcc)` with `maxAcc` 100, which is the only use of that argument.
+  - While `_nav.weakStart` is set, the status (`navEvaluate()`) reads "Señal GPS débil, precisión X m", where X is the raw accuracy of the latest fix (`_nav.weakAcc`). "Fuera de ruta" takes priority.
+  - The first fix of 30 m or better clears `weakStart` and resets the filter (smoothing, anchor, jump check). The marker then goes straight to the good fix. It does not smooth toward the weak position, and the jump check does not reject the correction.
+  - The start point of the route is never moved. If the accepted fix is more than 40 m from the route, the normal off-route rule recalculates.
+  - Console messages:
+    - "▶ Navigation started on a weak GPS fix: accuracy X m, Y s after pressing start"
+    - "GPS: first fix ≤ 30 m after a weak start …"
+  - **Limitation:** after a weak start, later fixes over 30 m are still rejected. If the phone never reports 30 m or better, the position stays at the start fix until it does.
 - Rejected counts are logged at most once a minute ("GPS: N fixes ignored in the last 60 s (accuracy > 30 m: a, jump > 90 km/h: b)") and once more on stop. If no fix has been accepted yet and some were rejected, the status reads "Señal GPS débil…".
 - Constants `NAV_MAX_ACCURACY_M`, `NAV_MAX_JUMP_MS`, `NAV_JUMP_ACCEPT_AFTER`, `NAV_SMOOTH_ALPHA`, the freeze constants above and `NAV_DISPLAY_SNAP_M` are at the top of the LIVE NAVIGATION section.
 - Measured in headless Chrome (v0.9):
@@ -452,7 +463,7 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
   - `data/network/manifest.json`: export date, feature counts, bbox
 - Properties kept: `osm_id, highway, name, oneway, lanes, maxspeed, access, bicycle` (null when missing).
 - **Direction tags (v0.12), written only when present:** `oneway:bicycle`, `junction`, `cycleway`, `cycleway:left`, `cycleway:right`, `cycleway:both`, `cycleway:left:oneway`, `cycleway:right:oneway`, `cycleway:both:oneway`. The `opposite` / `opposite_lane` / `opposite_track` variants are values of these keys. The list is `DIRECTION_TAGS` in the script, and the manifest records every tag kept under `tags`.
-- **Not re-exported yet:** the committed Dec 2026 files don't have these tags, so roundabouts and contraflow in the street data only take effect after the next export. `data/cycling-lanes.geojson` already carries its own OSM `cycleway` / `junction` tags.
+- **Re-exported 2026-12-14** with these tags. `streets.geojson` is 3.3 MB (198 ways with `junction`) and `footways.geojson` 2.9 MB; the feature counts (8,093 / 8,030) are unchanged. `data/cycling-lanes.geojson` carries its own OSM `cycleway` / `junction` tags.
 - On failure it exits with an error and leaves the existing files untouched. It uses the standard library only.
 - **Run by hand** from the repo root (`python scripts/export-network.py`) and commit the output. There is no scheduled job. The first export (Dec 2026) has 8,093 street ways and 8,030 footway ways, about 6 MB uncompressed.
 
@@ -738,7 +749,8 @@ Multiple users behind same NAT share one IP limit. Will improve with user accoun
 ### 6. Anonymous Deletion Scope
 Reimaginacion variant deletion via localStorage token only works from same browser/device. No cross-device deletion for anonymous users.
 
-### 7. Navigation start investigation (Dec 2026) — DIAGNOSIS ONLY, NO FIX APPLIED
+### 7. Navigation start investigation (Dec 2026)
+**Status (v0.13):** H1 is fixed by the weak-signal start (section 9, GPS filter). "Mi ubicación" now waits up to 8 s for a fix of 50 m or better (`routeGetUserLocation()`, `ROUTE_LOC_GOOD_M` / `ROUTE_LOC_WAIT_MS`). If none arrives, it uses the most accurate fix seen and shows "El punto de partida puede ser aproximado (precisión X m)" in `#route-from-note` under "Desde". The note is cleared by a new locate, a "Desde" search result or "Borrar ruta". "Cómo llegar hasta aquí" (`tap-menu.js`) still uses its own single `getCurrentPosition` and was not changed. The diagnosis below is kept as written.
 **Symptom (Android Chrome, Cimavilla):** after pressing start, the strip says "Buscando GPS…" and the bar "Señal GPS débil…", and navigation never starts. The blue 📍 dot looks right, but the route's green start is 150–250 m away, down toward Calle del Rosario.
 
 **Ranked findings:**
@@ -772,7 +784,7 @@ Reimaginacion variant deletion via localStorage token only works from same brows
 ### 8. One-way investigation (Dec 2026)
 **Status (v0.12):**
 - **Causes 1 and 4 are fixed:** oriented A*, roundabout default, bike contraflow flag and the export of the direction tags. Causes 2 (ciclocarriles direction) and 3 (pavement names) are **still open**.
-- Cause 4's street-data part needs a re-export (`python scripts/export-network.py`) before it takes effect.
+- Cause 4's street data was re-exported on 2026-12-14 (`exported_at` 2026-12-14T09:15:43Z). The live graph has 192,666 links and 24 contraflow links, the same as the simulated run below.
 - **Test results (headless Chrome, the same 60 random centre pairs as below, 55 with a route both before and after; the other 5 failed before as well):**
   - wrong-way metres on one-way bike/residential edges: 3,270 m in 28 routes → **0 m**
   - routes newly without a path: **0**
@@ -1060,8 +1072,34 @@ git clone https://github.com/mishkoyu/oxmap-backend
 **v0.12 - One-Way Streets in Safe Routing (December 2026)**
 - A* now runs oriented: safe routes no longer ride one-way streets against the flow. In 55 test routes, wrong-way riding went from 3,270 m to 0, with no route lost and +0.6% average length.
 - Footways and dismounts stay two-way. Bike contraflow is allowed when tagged (`contraflow: true` on the link). Roundabouts are one-way by default.
-- The export now writes `oneway:bicycle`, `junction` and `cycleway*` tags. Re-run `python scripts/export-network.py` for the street data to pick them up.
+- The export now writes `oneway:bicycle`, `junction` and `cycleway*` tags. The street data was re-exported with them on 2026-12-14.
+- **Pushed to `main` on 2026-12-14** (965b7b8..50707ab), and Render deployed it:
+  - f529e04 Ignore Python cache folder
+  - a6c8e40 Re-export street data with one-way and roundabout tags
+  - 89c0b34 Export one-way, roundabout and cycleway tags
+  - 50707ab Respect one-way streets in safe routing
+- **Live check:** the page, `map.js` and the network files return 200, and the live graph builds with no script errors.
+- **Repo note:** `.claude/settings.local.json` matches the `.claude/` ignore rule, but it has been tracked since commit c716c9f. It contains no keys or tokens. Untracking it (`git rm --cached`) would be a separate decision. No `.env` or credentials files exist, and no ignore pattern covers them.
 - Still open: ciclocarriles have no direction, and pavements borrow one-way street names (one-way investigation causes 2 and 3).
+
+**v0.13 - Navigation Starts on Weak GPS (December 2026)**
+- If no fix of 30 m or better arrives within 8 s, navigation starts from the best fix of 100 m or better. While it runs on that fix, the status reads "Señal GPS débil, precisión X m", and the first fix of 30 m or better clears it. After the start, the 30 m gate is unchanged.
+- "Mi ubicación" waits up to 8 s for a fix of 50 m or better. If none arrives, it uses the best fix and says the start point may be approximate.
+- **Tested in headless Chrome** (Casa les Pieces, simulated GPS):
+
+  | Accuracy fed | Result |
+  |---|---|
+  | 25 m | starts at 0.3 s, as before |
+  | 45 m | starts at 8.2 s with "Señal GPS débil, precisión 45 m" |
+  | 100 m | starts at 8.2 s |
+  | 120 m | never starts; "Señal GPS débil…" from 15 s |
+  | 45 m, then 20 m | the text clears on the 20 m fix; later 45 m fixes are rejected |
+  | 60 / 40 / 80 m | starts from the 40 m fix |
+  | 45 m, then 20 m shifted 60 m | the marker jumps straight to the 20 m fix |
+  | Mi ubicación, 70 m | fills after 8.2 s and shows the approximate-start note |
+  | Mi ubicación, 45 m or 25 m | fills at once |
+
+  No new console errors on load or on start; the only ones are the localhost CORS and favicon errors seen before.
 
 ---
 
@@ -1086,4 +1124,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.12)*
+*Last updated: December 2026 (v0.13)*
