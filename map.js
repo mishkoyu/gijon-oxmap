@@ -3234,6 +3234,26 @@ function safeRoutingLoadResidential() {
     });
 }
 
+// Main roads (trunk/primary/secondary): MATCHING ONLY. Passed to safeRoutingMatchCiclocarriles()
+// to give ciclocarriles their direction; never added to the graph, the node map or a route search.
+// If the file is missing, ciclocarriles are matched against streets only (one console warning).
+function safeRoutingLoadMainRoads() {
+    return fetch('data/network/main-roads.geojson')
+        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function (fc) {
+            var features = (fc && fc.features ? fc.features : []).filter(function (f) {
+                return f.geometry && f.geometry.type === 'LineString' && f.geometry.coordinates.length >= 2;
+            });
+            console.log('✓ Main roads loaded (ciclocarril matching only, not routed on): ' + features.length + ' ways');
+            return features;
+        })
+        .catch(function (err) {
+            console.warn('⚠ Main roads unavailable (data/network/main-roads.geojson: ' + err.message
+                + ') — ciclocarriles matched against streets only');
+            return [];
+        });
+}
+
 function safeRoutingLoadPedestrian() {
     if (safeRoutingPedestrian) return Promise.resolve(safeRoutingPedestrian);
     return safeRoutingLoadNetworkFile('footways.geojson', 'Footways').then(function (f) {
@@ -3286,6 +3306,171 @@ function safeRoutingDirection(props, edgeType) {
     return { forward: fwdOnly, reverse: revOnly, contraflow: null };
 }
 
+// ----------------------------------------------------------------------------
+// Ciclocarril direction (painted lanes on the road)
+// ----------------------------------------------------------------------------
+// red-de-ciclocarriles.geojson (tipo "CICLO CARRIL") has no direction field. Each of its
+// segments (consecutive vertex pair) takes the direction of the OSM street it lies on:
+// points every CICLOCARRIL_SAMPLE_M along the segment are matched to the nearest street
+// segment within CICLOCARRIL_MATCH_M that runs roughly parallel (≤ CICLOCARRIL_MATCH_MAX_ANGLE°).
+// The street's legal directions come from safeRoutingDirection() (oneway, roundabout, bike
+// contraflow), turned round when the lane is drawn against the street's node order, and
+// the majority over the samples wins (a tie between one-way and two-way goes to one-way).
+// A segment where fewer than half the sample points match still takes the direction (a wrongly blocked
+// direction only makes a route longer; a missed one-way sends riders against the flow) but is flagged weak:
+// these are mostly lanes along main roads.
+// Candidate roads: streets.geojson, the road ways inside the bike data, and main-roads.geojson
+// (trunk/primary/secondary, MATCHING ONLY: never added to the graph or any route search).
+// The result is written as plain tags on a per-segment copy of the lane (oneway,
+// oneway:bicycle), so the graph build reads it with the same safeRoutingDirection() logic.
+// Unmatched segments stay two-way. Segregated lanes and sendas are not touched.
+var CICLOCARRIL_MATCH_M = 8;
+var CICLOCARRIL_MATCH_MAX_ANGLE = 30;
+var CICLOCARRIL_SAMPLE_M = 10;
+var CICLOCARRIL_WEAK_SHARE = 0.5;    // segments with fewer matched sample points are flagged 'weak' (diagnostic only)
+var CICLOCARRIL_ROAD_RE = /^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|pedestrian)(_link)?$/;
+
+function safeRoutingIsCiclocarril(props) {
+    return String((props && props.tipo) || '').toUpperCase().replace(/\s+/g, '') === 'CICLOCARRIL';
+}
+
+// infra: bike-infrastructure features; streets: streets.geojson features;
+// mainRoads: main-roads.geojson features (matching only; [] if the file is missing).
+// Returns a new feature list for the graph: ciclocarriles replaced by direction-tagged
+// segments, everything else unchanged. Details on window.safeRoutingCiclocarrilMatch.
+function safeRoutingMatchCiclocarriles(infra, streets, mainRoads) {
+    var KX = 111320 * Math.cos(43.53 * Math.PI / 180), KY = 111320;
+    var P = function (c) { return [c[0] * KX, c[1] * KY]; };
+    var linesOf = function (g) {
+        if (!g) return [];
+        return g.type === 'LineString' ? [g.coordinates] : (g.type === 'MultiLineString' ? g.coordinates : []);
+    };
+    var CELL = 50, grid = {};
+    function addRoad(f, src) {
+        var props = f.properties || {};
+        linesOf(f.geometry).forEach(function (c) {
+            for (var i = 0; i < c.length - 1; i++) {
+                var s = { a: P(c[i]), b: P(c[i + 1]), props: props, src: src };
+                var x0 = Math.floor(Math.min(s.a[0], s.b[0]) / CELL), x1 = Math.floor(Math.max(s.a[0], s.b[0]) / CELL);
+                var y0 = Math.floor(Math.min(s.a[1], s.b[1]) / CELL), y1 = Math.floor(Math.max(s.a[1], s.b[1]) / CELL);
+                for (var x = x0; x <= x1; x++) for (var y = y0; y <= y1; y++) (grid[x + ',' + y] = grid[x + ',' + y] || []).push(s);
+            }
+        });
+    }
+    streets.forEach(function (f) { addRoad(f, 'street'); });
+    // Road ways inside the bike data (e.g. secondary roads tagged cycleway=shared_lane)
+    infra.forEach(function (f) {
+        var p = f.properties || {};
+        if (!safeRoutingIsCiclocarril(p) && CICLOCARRIL_ROAD_RE.test(String(p.highway || ''))) addRoad(f, 'bike-data');
+    });
+    // Main roads: geometry for matching only, the features themselves never reach the graph
+    (mainRoads || []).forEach(function (f) { addRoad(f, 'main-road'); });
+
+    function distToSeg(p, s) {
+        var dx = s.b[0] - s.a[0], dy = s.b[1] - s.a[1], L = dx * dx + dy * dy;
+        var t = L ? Math.max(0, Math.min(1, ((p[0] - s.a[0]) * dx + (p[1] - s.a[1]) * dy) / L)) : 0;
+        return Math.hypot(p[0] - s.a[0] - t * dx, p[1] - s.a[1] - t * dy);
+    }
+
+    var out = [], segInfo = [];
+    var sum = { segments: 0, matched: 0, oneway: 0, contraflow: 0, twoway: 0, unmatched: 0,
+                metres: 0, onewayM: 0, contraflowM: 0, twowayM: 0, unmatchedM: 0, weak: 0, weakM: 0,
+                mainRoadWays: (mainRoads || []).length, viaMainRoad: 0, viaMainRoadM: 0 };
+
+    infra.forEach(function (f) {
+        var props = f.properties || {};
+        if (!safeRoutingIsCiclocarril(props)) { out.push(f); return; }
+        linesOf(f.geometry).forEach(function (c) {
+            for (var i = 0; i < c.length - 1; i++) {
+                var a = P(c[i]), b = P(c[i + 1]);
+                var len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+                var lx = (b[0] - a[0]) / (len || 1), ly = (b[1] - a[1]) / (len || 1);
+                var n = Math.max(1, Math.floor(len / CICLOCARRIL_SAMPLE_M));
+                var votes = {}, samplesMatched = 0, best = null;
+                for (var k = 0; k < n; k++) {
+                    var t = (k + 0.5) / n, p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+                    var cx = Math.floor(p[0] / CELL), cy = Math.floor(p[1] / CELL), hit = null, hitD = CICLOCARRIL_MATCH_M;
+                    for (var gx = cx - 1; gx <= cx + 1; gx++) for (var gy = cy - 1; gy <= cy + 1; gy++) {
+                        (grid[gx + ',' + gy] || []).forEach(function (s) {
+                            var sl = Math.hypot(s.b[0] - s.a[0], s.b[1] - s.a[1]);
+                            if (!sl) return;
+                            var dot = (lx * (s.b[0] - s.a[0]) + ly * (s.b[1] - s.a[1])) / sl;
+                            if (Math.abs(dot) < Math.cos(CICLOCARRIL_MATCH_MAX_ANGLE * Math.PI / 180)) return; // not parallel
+                            var d = distToSeg(p, s);
+                            if (d <= hitD) { hitD = d; hit = { s: s, aligned: dot > 0, d: d }; }
+                        });
+                    }
+                    if (!hit) continue;
+                    samplesMatched++;
+                    var dir = safeRoutingDirection(hit.s.props, 'residential');
+                    var fwd = hit.aligned ? dir.forward : dir.reverse, rev = hit.aligned ? dir.reverse : dir.forward;
+                    var cf = dir.contraflow ? ((dir.contraflow === 'forward') === hit.aligned ? 'forward' : 'reverse') : null;
+                    var key = cf ? 'contra-' + cf : (fwd && rev ? 'both' : (fwd ? 'fwd' : 'rev'));
+                    votes[key] = (votes[key] || 0) + 1;
+                    if (!best || hit.d < best.d) best = hit;
+                }
+
+                var keys = Object.keys(votes), win = null;
+                keys.forEach(function (key) {
+                    if (!win || votes[key] > votes[win]
+                        || (votes[key] === votes[win] && win === 'both' && key !== 'both')) win = key;
+                });
+                if (win && (win === 'fwd' || win === 'rev') && votes[win === 'fwd' ? 'rev' : 'fwd'] === votes[win]) win = 'both'; // opposite directions tie: unknown
+
+                var segProps = { tipo: props.tipo, ciclocarril: true, oneway: null, 'oneway:bicycle': null,
+                                 ciclocarril_match: win ? (win === 'both' ? 'twoway' : (win.indexOf('contra') === 0 ? 'contraflow' : 'oneway')) : 'none',
+                                 matched_osm_id: best ? (best.s.props.osm_id || best.s.props['@id'] || null) : null,
+                                 matched_name: best ? (best.s.props.name || null) : null,
+                                 matched_source: best ? best.s.src : null };
+                if (win === 'fwd') segProps.oneway = 'yes';
+                else if (win === 'rev') segProps.oneway = '-1';
+                else if (win === 'contra-reverse') { segProps.oneway = 'yes'; segProps['oneway:bicycle'] = 'no'; }
+                else if (win === 'contra-forward') { segProps.oneway = '-1'; segProps['oneway:bicycle'] = 'no'; }
+
+                out.push({ type: 'Feature', properties: segProps, geometry: { type: 'LineString', coordinates: [c[i], c[i + 1]] } });
+                segInfo.push({ from: [c[i][1], c[i][0]], to: [c[i + 1][1], c[i + 1][0]], length: Math.round(len),
+                               samples: n, samplesMatched: samplesMatched, match: segProps.ciclocarril_match,
+                               weak: !!win && samplesMatched < CICLOCARRIL_WEAK_SHARE * n,
+                               oneway: segProps.oneway, street: segProps.matched_name, osm_id: segProps.matched_osm_id,
+                               source: segProps.matched_source, highway: best ? (best.s.props.highway || null) : null });
+                sum.segments++; sum.metres += len;
+                if (segInfo[segInfo.length - 1].weak) { sum.weak++; sum.weakM += len; }
+                if (segProps.matched_source === 'main-road') { sum.viaMainRoad++; sum.viaMainRoadM += len; }
+                if (segProps.ciclocarril_match === 'none') { sum.unmatched++; sum.unmatchedM += len; }
+                else {
+                    sum.matched++;
+                    if (segProps.ciclocarril_match === 'oneway') { sum.oneway++; sum.onewayM += len; }
+                    else if (segProps.ciclocarril_match === 'contraflow') { sum.contraflow++; sum.contraflowM += len; }
+                    else { sum.twoway++; sum.twowayM += len; }
+                }
+            }
+        });
+    });
+    ['metres', 'onewayM', 'contraflowM', 'twowayM', 'unmatchedM', 'weakM', 'viaMainRoadM'].forEach(function (k) { sum[k] = Math.round(sum[k]); });
+    window.safeRoutingCiclocarrilMatch = { summary: sum, segments: segInfo };
+    console.log('Ciclocarriles: ' + sum.segments + ' segments (' + sum.metres + ' m), matched ' + sum.matched
+        + ' — one-way ' + sum.oneway + ' (' + sum.onewayM + ' m), contraflow ' + sum.contraflow
+        + ', two-way ' + sum.twoway + ' (' + sum.twowayM + ' m); unmatched ' + sum.unmatched
+        + ' (' + sum.unmatchedM + ' m, kept two-way); weak matches ' + sum.weak + ' (' + sum.weakM
+        + ' m, < half the points matched); nearest road a main road for ' + sum.viaMainRoad + ' ('
+        + sum.viaMainRoadM + ' m; ' + sum.mainRoadWays + ' main-road ways loaded) — see window.safeRoutingCiclocarrilMatch');
+    return out;
+}
+
+// ----------------------------------------------------------------------------
+// Two-way overrides for segregated bike lanes (our decision, not an OSM edit)
+// ----------------------------------------------------------------------------
+// These ways in data/cycling-lanes.geojson are tagged one-way in OSM, but we route them both
+// ways, like every other segregated lane. Keyed by the feature's '@id'. Delete an entry to go
+// back to the OSM tags. Applies to the 'bike' layer only; the data file is not changed.
+// (The two Avenida de José Manuel Palacio ways, way/4582928 and way/107137001, are ciclocarriles
+// on a secondary road and deliberately NOT listed: they stay one-way.)
+var SAFE_ROUTING_TWO_WAY_OVERRIDES = {
+    'way/1320700403': 'Carril bici de Sanz Crespo (OSM oneway=yes)',
+    'way/1445362821': 'unnamed cycleway 43.5378,-5.7092 → 43.5376,-5.7107 (OSM oneway=yes)',
+    'way/293936756': 'unnamed cycleway roundabout, closed loop from 43.5373,-5.6877 (OSM junction=roundabout)'
+};
+
 // layers: [{ features, type, weight }, ...] — all merged into one graph.
 function safeRoutingBuildGraph(layers) {
     console.log('Building safe routing graph...');
@@ -3315,6 +3500,7 @@ function safeRoutingBuildGraph(layers) {
     }
 
     var graph = graphFactory();
+    var overridesApplied = [];
 
     function processFeatures(features, edgeType, weight) {
         features.forEach(function (f) {
@@ -3323,6 +3509,11 @@ function safeRoutingBuildGraph(layers) {
 
             var props = f.properties || {};
             var dir = safeRoutingDirection(props, edgeType);
+            var twoWayOverride = edgeType === 'bike' && props['@id'] && SAFE_ROUTING_TWO_WAY_OVERRIDES[props['@id']];
+            if (twoWayOverride) {
+                dir = { forward: true, reverse: true, contraflow: null };
+                overridesApplied.push(props['@id']);
+            }
             var lanes = props.lanes ? parseInt(props.lanes) : null;
             var highway = props.highway || null;
             var name = props.name || null;
@@ -3346,6 +3537,7 @@ function safeRoutingBuildGraph(layers) {
                     var dist = Math.sqrt(dx * dx + dy * dy) * 111320;
 
                     var edgeData = { weight: weight, distance: dist, type: edgeType, lanes: lanes, highway: highway, name: name };
+                    if (props.ciclocarril) edgeData.ciclocarril = true;
 
                     if (!graph.getNode(from.id)) graph.addNode(from.id, { lat: from.lat, lon: from.lon });
                     if (!graph.getNode(to.id)) graph.addNode(to.id, { lat: to.lat, lon: to.lon });
@@ -3364,6 +3556,11 @@ function safeRoutingBuildGraph(layers) {
     });
 
     console.log('✓ Graph built: ' + graph.getNodesCount() + ' nodes, ' + graph.getLinksCount() + ' edges');
+    var overrideIds = Object.keys(SAFE_ROUTING_TWO_WAY_OVERRIDES);
+    var missing = overrideIds.filter(function (id) { return overridesApplied.indexOf(id) < 0; });
+    console.log('Two-way overrides applied: ' + overridesApplied.length + ' of ' + overrideIds.length
+        + (missing.length ? ' (not found in the bike data: ' + missing.join(', ') + ')' : ''));
+    window.safeRoutingTwoWayOverridesApplied = overridesApplied.slice();
 
     return { graph: graph, nodeMap: nodeMap, nodeCount: nodeCount };
 }
@@ -3564,11 +3761,13 @@ function initSafeRouting() {
         routeLoadBikeInfra(),
         safeRoutingLoadResidential(),
         safeRoutingLoadPedestrian(),
-        safeRoutingLoadManifest()
+        safeRoutingLoadManifest(),
+        safeRoutingLoadMainRoads()      // matching only — see safeRoutingMatchCiclocarriles()
     ]).then(function (results) {
         var infra = results[0] || [];
         var streets = results[1] || [];
         var footways = results[2] || [];
+        var mainRoads = results[4] || []; // never passed to safeRoutingBuildGraph()
 
         window.bikeInfrastructure = { type: 'FeatureCollection', features: infra };
         window.residentialStreets = { type: 'FeatureCollection', features: streets };
@@ -3580,8 +3779,11 @@ function initSafeRouting() {
             + footways.length + ' footways)');
 
         try {
+            // Ciclocarriles take the direction of the street they lie on (graph copy only;
+            // window.bikeInfrastructure and the map layers keep the original features)
+            var infraForGraph = safeRoutingMatchCiclocarriles(infra, streets, mainRoads);
             var result = safeRoutingBuildGraph([
-                { features: infra, type: 'bike', weight: 1 },
+                { features: infraForGraph, type: 'bike', weight: 1 },
                 { features: footways, type: 'pedestrian', weight: 2 },
                 { features: streets, type: 'residential', weight: 3 }
             ]);

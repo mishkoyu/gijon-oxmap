@@ -466,6 +466,10 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
 - **Re-exported 2026-12-14** with these tags. `streets.geojson` is 3.3 MB (198 ways with `junction`) and `footways.geojson` 2.9 MB; the feature counts (8,093 / 8,030) are unchanged. `data/cycling-lanes.geojson` carries its own OSM `cycleway` / `junction` tags.
 - On failure it exits with an error and leaves the existing files untouched. It uses the standard library only.
 - **Run by hand** from the repo root (`python scripts/export-network.py`) and commit the output. There is no scheduled job. The first export (Dec 2026) has 8,093 street ways and 8,030 footway ways, about 6 MB uncompressed.
+- **Main roads, matching only (v0.15):** `data/network/main-roads.geojson` holds highway=trunk, primary and secondary, with their `_link` variants. It keeps only `osm_id`, `highway`, `name` and `oneway` (`MAIN_ROAD_TAGS`), plus the direction tags.
+  - `map.js` uses it only to give ciclocarriles their direction. It is never added to the graph, the node map or a route search.
+  - `python scripts/export-network.py --only main-roads` fetches and writes just this file, leaving `streets.geojson` and `footways.geojson` alone. The manifest keeps the other files' entries and its `exported_at`, and records the new file with its own `exported_at`, `tags` and `use`. A plain run writes all three files.
+  - **Status (2026-12-14):** not exported yet, because Overpass was down. Until it exists, the page logs one warning and matches ciclocarriles against streets only.
 
 **Loading (`map.js`, section "SAFE ROUTING — Phase 1/2"):** `safeRoutingLoadResidential()` loads streets, `safeRoutingLoadPedestrian()` loads footways, and `safeRoutingLoadManifest()` logs the export date and counts. Bike infrastructure still comes from `routeLoadBikeInfra()` (`data/cycling-lanes.geojson`, `red-de-sendas-ciclables`, `red-de-ciclocarriles`).
 
@@ -487,6 +491,57 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
   - **Not handled:** `oneway:bicycle=yes|-1` on a two-way street, which makes a street one-way for bikes only. There are none in Gijón's data.
   - `safeRoutingLinkBetween(graph, from, to)` returns the from→to link first and the reverse link only as a fallback. `safeRoutingScorePath()` uses it too, because the two directions of a segment can carry different data (a one-way street one way, a footway or contraflow link the other).
   - `safeRoutingComputeComponents()` still ignores direction. It reports weak connectivity, not whether every node can be reached by riding legally.
+- **Two-way overrides for segregated lanes (v0.15):** `SAFE_ROUTING_TWO_WAY_OVERRIDES` in `map.js`, just above `safeRoutingBuildGraph()`, is keyed by the `@id` of a feature in `cycling-lanes.geojson`. It forces these ways two-way on the bike layer, without changing the data file:
+
+  | Way | Name | OSM tag | Endpoints |
+  |---|---|---|---|
+  | way/1320700403 | Carril bici de Sanz Crespo | `oneway=yes` | 43.54057,-5.66612 → 43.54027,-5.66690 |
+  | way/1445362821 | unnamed cycleway | `oneway=yes` | 43.53776,-5.70919 → 43.53758,-5.71072 |
+  | way/293936756 | unnamed cycleway roundabout | `junction=roundabout` | closed loop at 43.53727,-5.68775 |
+
+  - Delete an entry to go back to the OSM tag.
+  - The two Avenida de José Manuel Palacio ways (way/4582928 and way/107137001, secondary roads with `cycleway=shared_lane`) are deliberately not listed, so they stay one-way.
+  - The console logs "Two-way overrides applied: N of 3", and `window.safeRoutingTwoWayOverridesApplied` lists them.
+  - Before the override, the roundabout and the unnamed way already had both links, and Sanz Crespo had 6 of 9 reverse links. These OSM cycleways are also in `footways.geojson`, whose links are always two-way. The override added 3 links.
+- **Ciclocarril direction (v0.14), `safeRoutingMatchCiclocarriles(infra, streets, mainRoads)`:**
+  - **Data:**
+    - `red-de-ciclocarriles.geojson` has only `geo_point`, `tipo` (always "CICLO CARRIL") and `longitud_m`, so it has no direction field.
+    - `data/cycling-lanes.geojson` is OSM data with no `tipo`. It is mostly `highway=cycleway|path`, plus 2 `secondary` road ways tagged `cycleway=shared_lane` on Avenida de José Manuel Palacio. `red-de-sendas-ciclables.geojson` has `layer` "SENDA CICLABLE".
+    - Ciclocarriles are recognised by `tipo` (`safeRoutingIsCiclocarril()`). About 1.6 km of ciclocarril lies within 8 m of a `cycling-lanes` way.
+  - **How it runs:** it is called in `initSafeRouting()` before the graph build, and only on a copy for the graph. `window.bikeInfrastructure` and the map layers keep the original features. The data files are unchanged.
+  - **Matching:**
+    - Each ciclocarril segment (consecutive vertex pair) is sampled every 10 m (`CICLOCARRIL_SAMPLE_M`).
+    - Each point is matched to the nearest street segment within 8 m (`CICLOCARRIL_MATCH_M`) that runs within 30° of parallel (`CICLOCARRIL_MATCH_MAX_ANGLE`). Candidates come from `streets.geojson` plus the road ways inside the bike data.
+    - That street's legal directions come from `safeRoutingDirection(props, 'residential')`, turned round when the lane is drawn against the street. The majority over the points wins.
+    - Ties: one-way beats two-way. Opposite one-way directions tied count as two-way.
+  - **Result on the lane:** the segment becomes a 2-point feature with `oneway` (`yes`/`-1`/null) and `oneway:bicycle=no` for contraflow streets. The graph build reads it with the same `safeRoutingDirection()`, and the links carry `ciclocarril: true`.
+  - **Unmatched** segments stay two-way. Segregated lanes and sendas are untouched: they keep their own OSM tags, so they are two-way unless OSM tags them `oneway`.
+  - **Diagnostics:** `window.safeRoutingCiclocarrilMatch` holds `{summary, segments}`, with each segment's `from`, `to`, `length`, `samplesMatched`/`samples`, `match`, `weak`, `oneway`, `street` and `osm_id`. The console prints one summary line.
+  - **Result (Dec 2026 data):** 159 segments, 13,118 m.
+
+    | Match | Segments | Metres |
+    |---|---|---|
+    | One-way | 69 | 7,070 |
+    | Contraflow (Calle Los Andes) | 3 | 306 |
+    | Two-way | 34 | 2,738 |
+    | Unmatched, kept two-way | 53 | 3,004 |
+
+  - **Weak matches:** 18 segments (3,831 m) took a direction even though fewer than half their points matched (`weak`). They are mostly lanes along main roads (primary/secondary), which are not in `streets.geojson`. Some took the direction of a side street or a service road, such as Parking Begoña (223 m from 1 of 22 points) or Calle Pintor Marola (516 m from 3 of 51).
+  - **Why weak matches still get a direction:** requiring half the points to match left 705 m of riding against parallel one-way streets in the 55-route test, and 6.8 km of lane with no direction. Without that rule it is 0 m. A wrongly imposed direction only blocks a legal direction, so routes get longer but are never illegal.
+  - **v0.15, main roads:**
+    - Candidate roads now also include `main-roads.geojson`. Each segment records `source` (`street` / `bike-data` / `main-road`) and the matched `highway`.
+    - Tested with an in-memory copy of the main roads around the ciclocarriles: 340 ways, from the OSM API because Overpass was down.
+
+      | Match | v0.14 | With main roads |
+      |---|---|---|
+      | One-way | 69 segments, 7.07 km | 143 segments, 11.87 km |
+      | Contraflow | 3, 0.31 km | 3, 0.31 km |
+      | Two-way | 34, 2.74 km | 11, 0.94 km |
+      | Unmatched | 53, 3.00 km | 2, 9 m (6 m near 43.53807,-5.67508; 3 m near 43.53721,-5.70030) |
+      | Weak | 18, 3.83 km | 0 |
+
+    - 101 segments (8.2 km) are matched to a main road.
+    - Avenida de la Costa and Avenida de José Manuel Palacio are dual carriageways with a ciclocarril on each side. Each lane now follows its own carriageway. v0.14 had set the westbound José Manuel Palacio lane against its traffic, from a nearby residential part of the same street, and set the Avenida de la Costa lanes from side streets (Plaza de Europa, La Acerona, Parking Begoña).
 - ngraph keeps one link per `from→to`. When layers share a segment, the layer added **last** wins. The order is bike → footways → streets, the same as the old bike → residential order.
 - OSM `highway=cycleway` is in footways, so it is typed `pedestrian` and not counted as protected in the safety score.
 
@@ -783,7 +838,7 @@ Reimaginacion variant deletion via localStorage token only works from same brows
 
 ### 8. One-way investigation (Dec 2026)
 **Status (v0.12):**
-- **Causes 1 and 4 are fixed:** oriented A*, roundabout default, bike contraflow flag and the export of the direction tags. Causes 2 (ciclocarriles direction) and 3 (pavement names) are **still open**.
+- **Causes 1 and 4 are fixed:** oriented A*, roundabout default, bike contraflow flag and the export of the direction tags. **Cause 2 is fixed in v0.14:** ciclocarriles take the direction of the street they lie on (section 10). Cause 3 (pavement names) is **still open**.
 - Cause 4's street data was re-exported on 2026-12-14 (`exported_at` 2026-12-14T09:15:43Z). The live graph has 192,666 links and 24 contraflow links, the same as the simulated run below.
 - **Test results (headless Chrome, the same 60 random centre pairs as below, 55 with a route both before and after; the other 5 failed before as well):**
   - wrong-way metres on one-way bike/residential edges: 3,270 m in 28 routes → **0 m**
@@ -1101,6 +1156,62 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
   No new console errors on load or on start; the only ones are the localhost CORS and favicon errors seen before.
 
+**v0.15 - Main Roads for Ciclocarril Matching + Segregated-Lane Overrides (December 2026)**
+- Three OSM one-way segregated ways are routed two-way through `SAFE_ROUTING_TWO_WAY_OVERRIDES` (section 10).
+- `scripts/export-network.py` can write `data/network/main-roads.geojson` (`--only main-roads`). `map.js` uses it only to match ciclocarriles, and if it is missing it warns once and falls back to streets.
+- **55-route test (headless Chrome).** "v0.14" is the current code with the override list emptied and no main-roads file.
+
+  | Measure | v0.14 | After |
+  |---|---|---|
+  | Wrong-way on streets | 0 m | 0 m |
+  | Wrong-way on segregated lanes (incl. José Manuel Palacio) | 0 m | 0 m |
+  | Ciclocarril against, new measure (streets + main roads) | 8,136 m | 99 m |
+  | Ciclocarril against, old measure (streets + main roads) | 11,044 m | 722 m |
+  | Ciclocarril against, new measure (streets only, as reported in v0.14) | 0 m | 554 m |
+  | Routes found | 55 | 55 |
+  | Length change | | average −0.8% (−14.9% to +6.9%) |
+  | Average safe % | 26.2 | 24.6 |
+  | Graph nodes | 86,629 | 86,629 |
+  | Graph links | 192,597 | 192,527 |
+
+  - The streets-only rise is the Plaza de Europa / Alfredo Truán / José Manuel Palacio side streets, which run the other way to the main carriageway the lane is painted on.
+  - The remaining 99 m is mostly 10 m per route on a 101 m segment beside Calle Alfredo Truán. 8 of its 10 points follow Avenida de la Costa, and the segment-level majority wins.
+  - 10–20 m per route uses Sanz Crespo against its OSM tag, which is by design.
+  - Graph nodes are unchanged, so no main-road geometry is in the graph.
+- **What changed:**
+  - **The override alone:** only route 13 changed. It now uses 10 m of Sanz Crespo against the OSM arrow, with the same length and safe %.
+  - **Main roads:** 17 routes changed. 12 had ridden a ciclocarril against the flow; the other 5 gained a lane direction v0.14 had wrongly blocked.
+  - **Segregated lanes:** of the 23 routes that use one, 11 changed. All 11 changed because of ciclocarril directions, not the segregated lanes.
+  - **Main roads:** no route rides one. Routes run more metres beside main roads only on pavements (+475 m in total) and on one segregated lane (route 41, +230 m).
+  - **Named cases:** Fombica, Emilio Tuya, Ventura and Melquíades, and city trips 1, 2, 4, 6, 7 and 10 are unchanged. Trips 3, 5, 8 and 9 changed: trip 3 went from 6.05 km at 32% to 6.10 km at 24%, trip 5 from 6.52 km at 26% to 6.36 km at 32%, trip 8 from 6.87 km at 16% to 6.90 km at 19%, and trip 9 from 4.07 km at 36% to 4.28 km at 34%.
+- **Console:** no new errors with the file present. Without it, there is one warning plus the browser's own 404 line.
+
+**v0.14 - Ciclocarriles Follow the Street's One-Way (December 2026)**
+- Each ciclocarril segment is matched (within 8 m, roughly parallel) to the OSM street it lies on and takes that street's direction, using `safeRoutingDirection()`: one-way, roundabout or bike contraflow. Segregated lanes and sendas are unchanged. Unmatched segments stay two-way.
+- **55-route test (headless Chrome, same 60 random centre pairs):**
+
+  | Measure | Before (v0.13) | After |
+  |---|---|---|
+  | Wrong-way on streets / one-way bike ways | 0 m | 0 m |
+  | Ciclocarril against the flow, new measure | 6,911 m | **0 m** |
+  | Ciclocarril against the flow, old measure | 14,321 m | 7,709 m |
+  | Routes found | 55 | 55, none lost |
+  | Length change | | average +0.1% (−15.5% to +14.6%) |
+  | Average safe % | 35.4 | 26.2 |
+  | Graph links | 192,666 | 192,597 |
+  | Contraflow links | 24 | 27 |
+  | Components / largest | 112 / 98.4% | 112 / 98.4% |
+
+  - The new measure samples every 10 m of a ciclocarril edge and compares it with the nearest parallel street.
+  - The old measure checks only an edge's midpoint against any one-way segment within 8 m. All of its remaining 7,709 m is on 10 edges where that nearest one-way segment is a cross street at 40–90°, so it is a test artefact.
+  - Average safe % falls because ciclocarriles ridden against the flow had counted as protected.
+- **Changed routes:** 27 of the 55 routes changed, all of which had ridden a ciclocarril against a parallel one-way street. The other 28 are identical. Of the 15 routes that use a segregated lane, the 8 without such a ciclocarril stretch are identical.
+- **Named cases:**
+  - Fombica → Calzada, Emilio Tuya → Carlos III, Melquíades → Ventura and city trips 1, 2, 4, 6, 7 and 10 are unchanged.
+  - Ventura → Melquíades (westbound): 0.24 km at 70% → 0.31 km at 0%. The 70% came from riding the ciclocarril against the flow. The route is now on pavements, and its steps still borrow the one-way street names (cause 3).
+  - City trips 3, 5, 8 and 9 changed. Their safe % fell, for example trip 5 went from 42% to 26%.
+- No new console errors.
+
 ---
 
 ## Planned Features
@@ -1124,4 +1235,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.13)*
+*Last updated: December 2026 (v0.15)*

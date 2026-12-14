@@ -5,15 +5,23 @@ to static GeoJSON files used by the safe-routing graph in map.js.
 
 Run by hand from the repo root, then commit the output:
 
-    python scripts/export-network.py
+    python scripts/export-network.py                     # all files
+    python scripts/export-network.py --only main-roads   # just one file (others untouched)
 
 Writes:
-    data/network/streets.geojson   highway=residential|tertiary|unclassified|living_street|pedestrian|service
-    data/network/footways.geojson  highway=footway|path|cycleway
-    data/network/manifest.json     export date, feature counts, bbox, tags kept
+    data/network/streets.geojson     highway=residential|tertiary|unclassified|living_street|pedestrian|service
+    data/network/footways.geojson    highway=footway|path|cycleway
+    data/network/main-roads.geojson  highway=trunk|primary|secondary (+ _link). MATCHING ONLY:
+                                     map.js uses it to give ciclocarriles the direction of the
+                                     road they are painted on; it is never added to the routing graph.
+    data/network/manifest.json       export date, feature counts, bbox, tags kept
 
 Properties: osm_id + KEEP_TAGS (null when missing) + DIRECTION_TAGS (only when
 present: oneway:bicycle, junction, cycleway[:left|:right|:both][:oneway]).
+main-roads keeps only MAIN_ROAD_TAGS (highway, name, oneway) + DIRECTION_TAGS.
+
+With --only, the other files are not fetched or rewritten; the manifest keeps their
+entries and records the new file with its own exported_at.
 
 If a request fails it is retried up to 3 times with backoff. If the whole
 bbox still fails, it is split into 4 tiles and the results are merged
@@ -41,9 +49,16 @@ BBOX = {"south": 43.47, "west": -5.73, "north": 43.58, "east": -5.58}
 CATEGORIES = {
     "streets": ["residential", "tertiary", "unclassified", "living_street", "pedestrian", "service"],
     "footways": ["footway", "path", "cycleway"],
+    # Matching only (ciclocarril direction), never routed on
+    "main-roads": ["trunk", "trunk_link", "primary", "primary_link", "secondary", "secondary_link"],
 }
 
 KEEP_TAGS = ["highway", "name", "oneway", "lanes", "maxspeed", "access", "bicycle"]
+
+# main-roads.geojson only needs what the direction matching reads (safeRoutingDirection
+# in map.js): oneway, plus the DIRECTION_TAGS below (oneway:bicycle, junction, cycleway*).
+MAIN_ROAD_TAGS = ["highway", "name", "oneway"]
+CATEGORY_TAGS = {"main-roads": MAIN_ROAD_TAGS}
 
 # Direction tags for bikes: legal contraflow (oneway:bicycle=no, cycleway*=opposite /
 # opposite_lane / opposite_track, cycleway:*:oneway=-1) and roundabouts (one-way by
@@ -123,14 +138,14 @@ def fetch_category(name, highways):
     return list(merged.values()), True
 
 
-def to_feature(el):
+def to_feature(el, keep_tags=KEEP_TAGS):
     geom = el.get("geometry") or []
     coords = [[pt["lon"], pt["lat"]] for pt in geom if pt]
     if len(coords) < 2:
         return None
     tags = el.get("tags", {})
     props = {"osm_id": el["id"]}
-    for key in KEEP_TAGS:
+    for key in keep_tags:
         props[key] = tags.get(key)
     for key in DIRECTION_TAGS:
         if key in tags:
@@ -142,13 +157,33 @@ def to_feature(el):
     }
 
 
+def parse_only(argv):
+    """--only NAME[,NAME] → list of category names, or None for all."""
+    if "--only" not in argv:
+        return None
+    i = argv.index("--only")
+    if i + 1 >= len(argv):
+        print("ERROR: --only needs a name: " + ", ".join(CATEGORIES), file=sys.stderr)
+        sys.exit(2)
+    names = [n.strip() for n in argv[i + 1].split(",") if n.strip()]
+    unknown = [n for n in names if n not in CATEGORIES]
+    if unknown or not names:
+        print("ERROR: unknown category {} (choose from: {})".format(unknown, ", ".join(CATEGORIES)), file=sys.stderr)
+        sys.exit(2)
+    return names
+
+
 def main():
+    only = parse_only(sys.argv[1:])
     collections = {}
     tiled = {}
     try:
         for name, highways in CATEGORIES.items():
+            if only is not None and name not in only:
+                continue
             elements, was_tiled = fetch_category(name, highways)
-            features = [f for f in (to_feature(el) for el in elements if el.get("type") == "way") if f]
+            keep = CATEGORY_TAGS.get(name, KEEP_TAGS)
+            features = [f for f in (to_feature(el, keep) for el in elements if el.get("type") == "way") if f]
             if not features:
                 raise ExportError("{}: Overpass returned 0 ways, refusing to write an empty file".format(name))
             features.sort(key=lambda f: f["properties"]["osm_id"])  # stable diffs between exports
@@ -160,14 +195,22 @@ def main():
         sys.exit(1)
 
     os.makedirs(OUT_DIR, exist_ok=True)
-    manifest = {
-        "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source": "OpenStreetMap via Overpass API (" + OVERPASS_URL + ")",
-        "license": "© OpenStreetMap contributors, ODbL",
-        "bbox": BBOX,
-        "tags": KEEP_TAGS + DIRECTION_TAGS,
-        "files": {},
-    }
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    manifest_path = os.path.join(OUT_DIR, "manifest.json")
+    if only is not None and os.path.exists(manifest_path):
+        # Partial export: keep the other files' entries and the main export date
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        manifest.setdefault("files", {})
+    else:
+        manifest = {
+            "exported_at": now,
+            "source": "OpenStreetMap via Overpass API (" + OVERPASS_URL + ")",
+            "license": "© OpenStreetMap contributors, ODbL",
+            "bbox": BBOX,
+            "tags": KEEP_TAGS + DIRECTION_TAGS,
+            "files": {},
+        }
 
     # Write everything to temp files first, then swap in, so a crash
     # mid-write never leaves a half-updated set of files.
@@ -183,7 +226,12 @@ def main():
             "highway": CATEGORIES[name],
             "tiled": tiled[name],
         }
-    manifest_path = os.path.join(OUT_DIR, "manifest.json")
+        if name in CATEGORY_TAGS:
+            manifest["files"][filename]["tags"] = CATEGORY_TAGS[name] + DIRECTION_TAGS
+        if name == "main-roads":
+            manifest["files"][filename]["use"] = "matching only (ciclocarril direction), not routed on"
+        if only is not None:
+            manifest["files"][filename]["exported_at"] = now
     with open(manifest_path + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
@@ -194,6 +242,8 @@ def main():
 
     print("\n✓ Export complete → data/network/")
     for filename, info in manifest["files"].items():
+        if only is not None and filename[:-len(".geojson")] not in only:
+            continue
         size_kb = os.path.getsize(os.path.join(OUT_DIR, filename)) / 1024
         print("  {}: {} features ({:.0f} KB)".format(filename, info["features"], size_kb))
 
