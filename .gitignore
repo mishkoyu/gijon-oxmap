@@ -15,3 +15,6 @@ Thumbs.db
 # Node (if applicable)
 node_modules/
 npm-debug.log
+
+# Python
+__pycache__/
