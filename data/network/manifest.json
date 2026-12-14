@@ -1,5 +1,5 @@
 {
-  "exported_at": "2026-12-10T13:20:25Z",
+  "exported_at": "2026-12-14T09:15:43Z",
   "source": "OpenStreetMap via Overpass API (https://overpass-api.de/api/interpreter)",
   "license": "© OpenStreetMap contributors, ODbL",
   "bbox": {
@@ -8,6 +8,24 @@
     "north": 43.58,
     "east": -5.58
   },
+  "tags": [
+    "highway",
+    "name",
+    "oneway",
+    "lanes",
+    "maxspeed",
+    "access",
+    "bicycle",
+    "oneway:bicycle",
+    "junction",
+    "cycleway",
+    "cycleway:left",
+    "cycleway:right",
+    "cycleway:both",
+    "cycleway:left:oneway",
+    "cycleway:right:oneway",
+    "cycleway:both:oneway"
+  ],
   "files": {
     "streets.geojson": {
       "features": 8093,
