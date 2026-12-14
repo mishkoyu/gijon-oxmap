@@ -1888,7 +1888,9 @@ function safeRoutingFindPath(startNodeId, endNodeId) {
     }
 
     var pathFinder = pathFinderFactory(graph, {
-        oriented: false,
+        // Oriented: only links from→to are followed, so one-way streets are respected.
+        // Two-way edges (footways, dismounts, untagged streets, legal bike contraflow) have both links.
+        oriented: true,
         heuristic: function (fromNode, toNode) {
             var a = fromNode.data, b = toNode.data;
             if (!a || !b) return 0;
@@ -1939,12 +1941,11 @@ function safeRoutingScorePath(nodePath) {
         var edgeType = 'residential';
         var edgeDist = 0;
 
-        graph.forEachLinkedNode(fromId, function (linkedNode, link) {
-            if (link.toId === toId || link.fromId === toId) {
-                edgeType = link.data.type;
-                edgeDist = link.data.distance;
-            }
-        });
+        var link = safeRoutingLinkBetween(graph, fromId, toId);
+        if (link) {
+            edgeType = link.data.type;
+            edgeDist = link.data.distance;
+        }
 
         totalDist += edgeDist;
 
@@ -2062,12 +2063,16 @@ var STEP_PAVEMENT_NAME_M = 15;   // pavement borrows a street name within this d
 var STEP_MIN_M = 15;             // shorter (non-dismount) steps are merged
 var STEP_MIN_DISMOUNT_M = 5;     // shorter dismounts are not shown
 
+// The link used to travel fromId → toId: the from→to link when there is one (the graph is
+// oriented, and the two directions of a segment can carry different data, e.g. a one-way
+// street one way and a footway or contraflow link the other), else the reverse link.
 function safeRoutingLinkBetween(graph, fromId, toId) {
-    var found = null;
+    var exact = null, reverse = null;
     graph.forEachLinkedNode(fromId, function (linkedNode, link) {
-        if (link.toId === toId || link.fromId === toId) found = link;
+        if (link.fromId === fromId && link.toId === toId) exact = link;
+        else if (link.fromId === toId && link.toId === fromId) reverse = link;
     });
-    return found;
+    return exact || reverse;
 }
 
 function safeRoutingFormatDist(m) {
@@ -3143,6 +3148,38 @@ function safeRoutingNodeKey(lon, lat) {
     return lon.toFixed(SAFE_ROUTING_SNAP_DECIMALS) + ',' + lat.toFixed(SAFE_ROUTING_SNAP_DECIMALS);
 }
 
+// Legal riding directions of one feature, relative to its node order.
+// Returns { forward, reverse, contraflow } where contraflow is 'forward' / 'reverse' when
+// that direction is only legal for bikes (against the one-way arrow), else null.
+// - Pedestrian edges (footways) are always two-way: walking against a one-way street is fine.
+// - oneway=yes|true|1 → forward only; oneway=-1|reverse → reverse only; anything else → both.
+// - junction=roundabout|circular with no oneway tag → oneway=yes (oneway=no keeps it two-way).
+// - Bike contraflow (the against-arrow direction stays, flagged): oneway:bicycle=no,
+//   cycleway / cycleway:left|right|both = opposite* (opposite, opposite_lane, opposite_track),
+//   or cycleway:left|right|both:oneway = -1 (lane runs against a forward one-way) or no (two-way lane).
+// Tag values are compared lowercase and trimmed.
+function safeRoutingDirection(props, edgeType) {
+    if (edgeType === 'pedestrian') return { forward: true, reverse: true, contraflow: null };
+    var tag = function (k) { return String(props[k] == null ? '' : props[k]).toLowerCase().trim(); };
+    var ow = tag('oneway');
+    var junction = tag('junction');
+    if (!ow && (junction === 'roundabout' || junction === 'circular')) ow = 'yes';
+    var fwdOnly = (ow === 'yes' || ow === 'true' || ow === '1');
+    var revOnly = (ow === '-1' || ow === 'reverse');
+    if (!fwdOnly && !revOnly) return { forward: true, reverse: true, contraflow: null };
+
+    var legal = tag('oneway:bicycle') === 'no';
+    ['cycleway', 'cycleway:left', 'cycleway:right', 'cycleway:both'].forEach(function (k) {
+        if (tag(k).indexOf('opposite') === 0) legal = true;
+    });
+    ['cycleway:left:oneway', 'cycleway:right:oneway', 'cycleway:both:oneway'].forEach(function (k) {
+        var v = tag(k);
+        if (v === 'no' || (v === '-1' && fwdOnly)) legal = true;
+    });
+    if (legal) return { forward: true, reverse: true, contraflow: fwdOnly ? 'reverse' : 'forward' };
+    return { forward: fwdOnly, reverse: revOnly, contraflow: null };
+}
+
 // layers: [{ features, type, weight }, ...] — all merged into one graph.
 function safeRoutingBuildGraph(layers) {
     console.log('Building safe routing graph...');
@@ -3179,9 +3216,7 @@ function safeRoutingBuildGraph(layers) {
             if (!geom) return;
 
             var props = f.properties || {};
-            var owStr = String(props.oneway || '').toLowerCase().trim();
-            var isOwForward = (owStr === 'yes' || owStr === 'true' || owStr === '1');
-            var isOwReverse = (owStr === '-1' || owStr === 'reverse');
+            var dir = safeRoutingDirection(props, edgeType);
             var lanes = props.lanes ? parseInt(props.lanes) : null;
             var highway = props.highway || null;
             var name = props.name || null;
@@ -3209,8 +3244,10 @@ function safeRoutingBuildGraph(layers) {
                     if (!graph.getNode(from.id)) graph.addNode(from.id, { lat: from.lat, lon: from.lon });
                     if (!graph.getNode(to.id)) graph.addNode(to.id, { lat: to.lat, lon: to.lon });
 
-                    if (!isOwReverse) graph.addLink(from.id, to.id, edgeData);
-                    if (!isOwForward) graph.addLink(to.id, from.id, edgeData);
+                    // A* runs oriented: a link only exists in the directions that are legal to ride.
+                    // The against-arrow link of a legal bike contraflow carries contraflow: true.
+                    if (dir.forward) graph.addLink(from.id, to.id, dir.contraflow === 'forward' ? Object.assign({ contraflow: true }, edgeData) : edgeData);
+                    if (dir.reverse) graph.addLink(to.id, from.id, dir.contraflow === 'reverse' ? Object.assign({ contraflow: true }, edgeData) : edgeData);
                 }
             });
         });

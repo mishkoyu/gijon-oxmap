@@ -451,6 +451,8 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
   - `data/network/footways.geojson`: highway=footway, path, cycleway
   - `data/network/manifest.json`: export date, feature counts, bbox
 - Properties kept: `osm_id, highway, name, oneway, lanes, maxspeed, access, bicycle` (null when missing).
+- **Direction tags (v0.12), written only when present:** `oneway:bicycle`, `junction`, `cycleway`, `cycleway:left`, `cycleway:right`, `cycleway:both`, `cycleway:left:oneway`, `cycleway:right:oneway`, `cycleway:both:oneway`. The `opposite` / `opposite_lane` / `opposite_track` variants are values of these keys. The list is `DIRECTION_TAGS` in the script, and the manifest records every tag kept under `tags`.
+- **Not re-exported yet:** the committed Dec 2026 files don't have these tags, so roundabouts and contraflow in the street data only take effect after the next export. `data/cycling-lanes.geojson` already carries its own OSM `cycleway` / `junction` tags.
 - On failure it exits with an error and leaves the existing files untouched. It uses the standard library only.
 - **Run by hand** from the repo root (`python scripts/export-network.py`) and commit the output. There is no scheduled job. The first export (Dec 2026) has 8,093 street ways and 8,030 footway ways, about 6 MB uncompressed.
 
@@ -460,7 +462,20 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
 - One call, with layers `[{features, type, weight}]`: bike 1, pedestrian 2 (footways), residential 3 (streets).
 - Every vertex is snapped to a shared 5-decimal grid (~1 m) via `safeRoutingNodeKey()`, so lines meeting at a junction share a node. Node coordinates are the snapped values.
 - **Path order (v0.9 fix):** ngraph.path's `find(start, end)` returns nodes destination-first. `safeRoutingFindPath()` reverses the result so `nodePath`, `route.coordinates` and `steps` run origin → destination. Before this fix, safe-route navigation said "Has llegado" right after starting, and turn directions were mirrored.
-- One-way handling is unchanged (`oneway=yes/-1`). Note that A* runs with `oriented: false`, so one-way is not enforced during pathfinding.
+- **One-way (v0.12):** `safeRoutingDirection(props, edgeType)` decides which links a feature gets, and A* runs with `oriented: true`, so it only follows from→to links. Tag values are compared lowercase and trimmed.
+  - **Pedestrian (footways) and dismount edges:** always two-way, since walking against a one-way street is fine. Footway `oneway` tags are ignored.
+  - **Bike and residential edges:**
+    - `oneway=yes|true|1` gives forward only.
+    - `-1|reverse` gives reverse only.
+    - Anything else, including `no`, gives both.
+    - `junction=roundabout|circular` with no `oneway` tag counts as `oneway=yes`; `oneway=no` keeps it two-way.
+  - **Legal bike contraflow:** the against-arrow link is still added, with `contraflow: true` in its data. It applies when any of these hold:
+    - `oneway:bicycle=no`
+    - `cycleway` / `cycleway:left|right|both` value starting with `opposite`
+    - `cycleway:left|right|both:oneway=no`, or `=-1` on a forward one-way
+  - **Not handled:** `oneway:bicycle=yes|-1` on a two-way street, which makes a street one-way for bikes only. There are none in Gijón's data.
+  - `safeRoutingLinkBetween(graph, from, to)` returns the from→to link first and the reverse link only as a fallback. `safeRoutingScorePath()` uses it too, because the two directions of a segment can carry different data (a one-way street one way, a footway or contraflow link the other).
+  - `safeRoutingComputeComponents()` still ignores direction. It reports weak connectivity, not whether every node can be reached by riding legally.
 - ngraph keeps one link per `from→to`. When layers share a segment, the layer added **last** wins. The order is bike → footways → streets, the same as the old bike → residential order.
 - OSM `highway=cycleway` is in footways, so it is typed `pedestrian` and not counted as protected in the safety score.
 
@@ -754,6 +769,111 @@ Reimaginacion variant deletion via localStorage token only works from same brows
 - Make the gate adaptive. Until the first fix is accepted, accept fixes up to ~100 m after a few seconds (or the best fix seen), then tighten back to 30 m for smoothing. Show the reported accuracy in the status ("Precisión 45 m").
 - Optional: get the origin from a short watch that waits for accuracy ≤ 50 m, or recalculate right after the first accepted fix when it is more than 40 m from the route start.
 
+### 8. One-way investigation (Dec 2026)
+**Status (v0.12):**
+- **Causes 1 and 4 are fixed:** oriented A*, roundabout default, bike contraflow flag and the export of the direction tags. Causes 2 (ciclocarriles direction) and 3 (pavement names) are **still open**.
+- Cause 4's street-data part needs a re-export (`python scripts/export-network.py`) before it takes effect.
+- **Test results (headless Chrome, the same 60 random centre pairs as below, 55 with a route both before and after; the other 5 failed before as well):**
+  - wrong-way metres on one-way bike/residential edges: 3,270 m in 28 routes → **0 m**
+  - routes newly without a path: **0**
+  - average length change: **+0.6%** (median 0%, range −8% to +10%)
+  - average safe %: 36.5 → 35.4
+  - ciclocarril-against-flow metres (cause 2): 15,604 → 14,321
+- **Re-export simulated:** with the Overpass direction tags merged into the served street data in memory, the graph had 24 contraflow links and 1,320 fewer links (roundabouts become one-way). All 55 routes and 14 named cases were identical to the run without the merged tags.
+- **The investigation's "+22% longer" was an artefact.** It summed edge `distance`, which overstates east–west edges (no cos(lat)); route `distKm` uses the coordinates.
+- **Fixed cases, all found** (before → after):
+
+  | Case | Before | After |
+  |---|---|---|
+  | Fombica → Calzada lane | 0.35 km, 96% | unchanged |
+  | Emilio Tuya → Carlos III | 0.61 km, 13 m wrong-way | 0.63 km, 1 m |
+  | Ventura Álvarez Sala → Melquíades Álvarez (westbound, against the one-way) | 0.23 km, 0%, 11 m wrong-way | 0.24 km, 70%, 0 m |
+
+  - The remaining 1 m on Emilio Tuya → Carlos III is a segment shared with a two-way `highway=pedestrian` way (OSM 471108409). It is legal in the graph, but the test oracle flagged it.
+  - The new westbound route uses the Muro bike lane with 2 dismounts. Its steps include "Gira a la izquierda en Calle Ventura Alvarez Sala, sigue 30 m" → "Da la vuelta y sigue por el carril bici, 250 m", which reads oddly.
+  - 10 random city trips all found a route; their wrong-way metres went to 0.
+
+**Also seen, not fixed:**
+- Edge `distance` in `safeRoutingBuildGraph()` is `√(dx² + dy²) × 111,320` on raw degrees, with no cos(lat). So A* weights east–west edges about 1.38× heavier than north–south ones.
+- `safeRoutingComponents` measures weak connectivity, not whether nodes can be reached when riding only in legal directions.
+
+The diagnosis below is kept as it was written.
+
+**Original diagnosis (before v0.12):**
+**Symptom:** safe-route instructions send cyclists the wrong way on one-way streets, e.g. westbound along Calle Melquíades Álvarez / Calle Ventura Álvarez Sala.
+
+**How one-way is read now:**
+- **Export:** `scripts/export-network.py` `KEEP_TAGS` (L43) keeps only `oneway`. `oneway:bicycle`, `cycleway*` and `junction` are dropped in `to_feature()` (L114–127).
+- **Graph build:** `safeRoutingBuildGraph()` (`map.js` L3182–3184) is case-insensitive (lowercase + trim). `yes`/`true`/`1` adds only from→to, and `-1`/`reverse` adds only to→from (L3212–3213). Every other value, or none, adds both directions. The export only contains `yes` (2,779 street ways, 3 footways), `no` and none.
+- **Edge types:**
+  - **Residential and pedestrian:** links are built correctly.
+  - **Bike:** `data/cycling-lanes.geojson` keeps its OSM `oneway` (4 ways are `yes`). `red-de-sendas-ciclables` and `red-de-ciclocarriles` have no direction field at all, so they are always two-way.
+  - **Dismount:** always bidirectional (`safeRoutingAddTransfers()` L3383–3384).
+- **Step text:** `safeRoutingBuildSteps()` (L2164) uses the path's node order (origin → destination since v0.9) and bearings from the coordinates. `safeRoutingLinkBetween()` (L2065–2071) finds a link in either direction, so a reversed edge still gives its name and type. The text never states a direction, so the step builder itself is not a cause. It faithfully describes whatever path A* returns.
+
+**Ranked causes:**
+1. **A\* ignores direction. Our code.** `safeRoutingFindPath()` passes `oriented: false` (`map.js` L1891). In ngraph.path 1.5.0 that makes A* walk every link both ways, so the correctly built one-way links have no effect.
+   - In 60 random centre routes (145 km), 31 used a one-way carriageway against the flow, 3.5 km in total.
+   - A scratch copy of the same A* with `oriented: true` found all 60 routes, with 0 m against the flow. Total length rose 22%, to 177 km.
+2. **Ciclocarriles have no direction and are two-way, at weight 1. Our code's assumption, plus a source-data gap.**
+   - `red-de-ciclocarriles.geojson` only has `geo_point`, `tipo` and `longitud_m`.
+   - 8.2 of its 13.1 km lie on one-way streets.
+   - In the same 60 routes, 16.0 km were ridden on ciclocarriles against the street's direction, in 42 routes. These steps read "el carril bici", so they don't appear in the street-name counts below.
+   - Cause 1's fix alone does not remove this.
+3. **Pavements borrow the one-way street's name. Our code (v0.9 pavement names).** `safeRoutingBuildSteps()` L2174–2176 → `safeRoutingNearestStreetName()`.
+   - The route runs on two-way OSM footways beside the street, but the step says "Sigue por Calle X", which reads as riding the street the wrong way.
+   - This is most of the named wrong-way steps: 213 of 257, 13.3 km.
+   - The Ventura / Melquíades case is exactly this.
+4. **Tags dropped at export. Our code (export script).**
+   - 182 `junction=roundabout` ways without `oneway`, plus 2 `junction=circular`, become two-way. Roundabout implies one-way.
+   - 3 `oneway=yes` + `oneway:bicycle=no` ways, 4 `cycleway:left=opposite` and 1 `cycleway:left:oneway=-1` lose their legal contraflow. This matters once cause 1 is fixed, because they would then be blocked for bikes.
+   - Counts are from an Overpass query on the export bbox and highway types, Dec 2026.
+5. **Dismounts are bidirectional.** This is fine for walking the bike. In 8 cases a dismount landed on a street node and the next edge was ridden against the flow, which is a symptom of cause 1, not a separate cause.
+
+**Ventura Álvarez Sala / Melquíades Álvarez: the graph and the source data both match the OSM tags.**
+- **The ways:**
+
+  | Way | OSM id | Type | Tags | Nodes | Bearing | Ends |
+  |---|---|---|---|---|---|---|
+  | Calle Melquiades Álvarez | 4536539 | tertiary | `oneway=yes` | 5 | 74–77° | -5.66351,43.54441 → -5.66258,43.54457 |
+  | Calle Ventura Alvarez Sala | 4523285 | tertiary | `oneway=yes` | 5 | 105° | -5.66258,43.54457 → -5.66178,43.54441 |
+
+  The two ways are consecutive, and the legal direction is eastbound.
+- **The graph:** every segment has only the from→to (east) link, type residential, with no reverse link.
+- **OSM arrows:** these are drawn from the way's node order, so they can't disagree with the digitised coordinates. The earlier "arrows vs coordinates" explanation is not supported. If the street signs on site point west, OSM itself is wrong; that can't be checked from here.
+- **The route:**
+  - East → west: 228 m, built from pavement edges (20 pedestrian edges, no residential edge on these two streets). The text says "Gira a la izquierda en Calle Ventura Alvarez Sala, sigue 100 m" → "Sigue por Calle Melquiades Álvarez, 100 m", so it reads as wrong-way (cause 3).
+  - It also rides 8 m of Calle Trinidad against the flow (cause 1).
+  - West → east: same path, legal.
+
+**Route test (headless Chrome, 60 random safe routes ≥ 700 m in the centre, 145 km):**
+- 160 distinct one-way streets were used.
+- 472 steps were mostly on a named one-way street, matched by name within 20 m and compared by direction:
+  - 215 match the legal direction.
+  - 257 don't: 213 on pavement (13.3 km), 39 on the carriageway (3.5 km) and 5 on bike edges (80 m).
+
+| Street | Steps against / one-way steps | Metres against | Where |
+|---|---|---|---|
+| Avenida Hermanos Felgueroso | 13 / 34 | 734 | pavement |
+| Camín de La Fontica – La Salle | 7 / 7 | 1,253 | carriageway |
+| Campo Valdés | 7 / 7 | 700 | carriageway |
+| Calle María Cristina | 7 / 8 | 265 | pavement |
+| Plaza del Arcipreste Piquero | 7 / 7 | 126 | carriageway |
+| Calle Marqués de Urquijo | 6 / 10 | 1,041 | pavement |
+| Calle Feijoo | 6 / 14 | 104 | pavement |
+| Calle Alonso de Ojeda | 5 / 5 | 571 | pavement |
+| Calle Eleuterio Quintanilla | 5 / 5 | 303 | pavement |
+| Avenida de la Costa | 5 / 6 | 194 | mostly pavement |
+
+**Proposed fixes (1 and 4 applied in v0.12; 2 and 3 not applied):**
+1. Set `oriented: true` in `safeRoutingFindPath()`. Two-way edges already have both links, so nothing else is needed. Check that the v0.9 path reverse still holds, and re-run the connectivity and route tests. Expect longer routes (+22% in the test).
+2. Give ciclocarril (and senda) segments the direction of the one-way OSM street they lie on, within ~8 m, and add only the legal link. Alternatively, take shared lanes from OSM `cycleway*=shared_lane`.
+3. Don't borrow a one-way street's name for a pavement step travelled against it. Say "por la acera de Calle X" or fall back to "el camino peatonal", or treat long pavement stretches as walking (Spanish rules generally don't allow cycling on pavements).
+4. Export `oneway:bicycle`, `cycleway`, `cycleway:left/right/both` (+ `:oneway`) and `junction`. In the build, treat `junction=roundabout|circular` as `oneway=yes` unless `oneway=no`, and treat `oneway:bicycle=no` or a `cycleway*=opposite*` tag as two-way for bikes.
+5. No change needed for dismounts once fix 1 is in place.
+
+**Source data vs our code:** for this case, no source-data error was found. Causes 1, 3 and 4 are in our code. Cause 2 is our two-way assumption on a dataset with no direction field.
+
 ---
 
 ## Investigated & Abandoned
@@ -937,6 +1057,12 @@ git clone https://github.com/mishkoyu/oxmap-backend
 **v0.11 - GPS Accuracy Readout (December 2026)**
 - "Precisión N m" label (green ≤ 30 / orange ≤ 50 / red above) in the navigation bar and the route planner, from the raw device accuracy, rejected fixes included. Display only, with no change to the GPS filter or start logic.
 
+**v0.12 - One-Way Streets in Safe Routing (December 2026)**
+- A* now runs oriented: safe routes no longer ride one-way streets against the flow. In 55 test routes, wrong-way riding went from 3,270 m to 0, with no route lost and +0.6% average length.
+- Footways and dismounts stay two-way. Bike contraflow is allowed when tagged (`contraflow: true` on the link). Roundabouts are one-way by default.
+- The export now writes `oneway:bicycle`, `junction` and `cycleway*` tags. Re-run `python scripts/export-network.py` for the street data to pick them up.
+- Still open: ciclocarriles have no direction, and pavements borrow one-way street names (one-way investigation causes 2 and 3).
+
 ---
 
 ## Planned Features
@@ -960,4 +1086,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.11)*
+*Last updated: December 2026 (v0.12)*
