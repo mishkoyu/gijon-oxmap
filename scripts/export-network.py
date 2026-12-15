@@ -11,14 +11,19 @@ Run by hand from the repo root, then commit the output:
 Writes:
     data/network/streets.geojson     highway=residential|tertiary|unclassified|living_street|pedestrian|service
     data/network/footways.geojson    highway=footway|path|cycleway
-    data/network/main-roads.geojson  highway=trunk|primary|secondary (+ _link). MATCHING ONLY:
-                                     map.js uses it to give ciclocarriles the direction of the
-                                     road they are painted on; it is never added to the routing graph.
+    data/network/main-roads.geojson  highway=motorway|trunk|primary|secondary (+ _link). map.js uses
+                                     it to give ciclocarriles the direction (and rating) of the road
+                                     they are painted on, and as the last-resort layer of the routing
+                                     graph. Ways closed to bikes (motorway, motorroad=yes, bicycle=no,
+                                     access=no|private without a bicycle allowance) are kept in the
+                                     file so map.js can see them, and map.js leaves them out of the graph.
     data/network/manifest.json       export date, feature counts, bbox, tags kept
 
 Properties: osm_id + KEEP_TAGS (null when missing) + DIRECTION_TAGS (only when
 present: oneway:bicycle, junction, cycleway[:left|:right|:both][:oneway]).
-main-roads keeps only MAIN_ROAD_TAGS (highway, name, oneway) + DIRECTION_TAGS.
+main-roads keeps only MAIN_ROAD_TAGS (highway, name, oneway + ACCESS_TAGS) + DIRECTION_TAGS.
+ACCESS_TAGS (motorroad, bicycle, access, motorcar, highway) are kept for main-roads and streets,
+so map.js can tell which ways are closed to bikes.
 
 With --only, the other files are not fetched or rewritten; the manifest keeps their
 entries and records the new file with its own exported_at.
@@ -49,16 +54,24 @@ BBOX = {"south": 43.47, "west": -5.73, "north": 43.58, "east": -5.58}
 CATEGORIES = {
     "streets": ["residential", "tertiary", "unclassified", "living_street", "pedestrian", "service"],
     "footways": ["footway", "path", "cycleway"],
-    # Matching only (ciclocarril direction), never routed on
-    "main-roads": ["trunk", "trunk_link", "primary", "primary_link", "secondary", "secondary_link"],
+    # Ciclocarril matching + last-resort routing. motorway/motorway_link are included so map.js
+    # can see them, and are always treated as closed to bikes there.
+    "main-roads": ["motorway", "motorway_link", "trunk", "trunk_link", "primary", "primary_link",
+                   "secondary", "secondary_link"],
 }
 
-KEEP_TAGS = ["highway", "name", "oneway", "lanes", "maxspeed", "access", "bicycle"]
+# Tags that say whether a way is closed to bikes (read by safeRoutingIsBannedForBikes in map.js)
+ACCESS_TAGS = ["motorroad", "bicycle", "access", "motorcar", "highway"]
+
+KEEP_TAGS = ["highway", "name", "oneway", "lanes", "maxspeed", "access", "bicycle", "motorroad", "motorcar"]
 
 # main-roads.geojson only needs what the direction matching reads (safeRoutingDirection
-# in map.js): oneway, plus the DIRECTION_TAGS below (oneway:bicycle, junction, cycleway*).
-MAIN_ROAD_TAGS = ["highway", "name", "oneway"]
-CATEGORY_TAGS = {"main-roads": MAIN_ROAD_TAGS}
+# in map.js): oneway, plus the DIRECTION_TAGS below (oneway:bicycle, junction, cycleway*),
+# and the ACCESS_TAGS for the banned-for-bikes rule.
+MAIN_ROAD_TAGS = ["highway", "name", "oneway", "motorroad", "bicycle", "access", "motorcar"]
+# Footways are walking links in map.js (never banned), so they don't need motorroad/motorcar
+FOOTWAY_TAGS = ["highway", "name", "oneway", "lanes", "maxspeed", "access", "bicycle"]
+CATEGORY_TAGS = {"main-roads": MAIN_ROAD_TAGS, "footways": FOOTWAY_TAGS}
 
 # Direction tags for bikes: legal contraflow (oneway:bicycle=no, cycleway*=opposite /
 # opposite_lane / opposite_track, cycleway:*:oneway=-1) and roundabouts (one-way by
@@ -229,7 +242,8 @@ def main():
         if name in CATEGORY_TAGS:
             manifest["files"][filename]["tags"] = CATEGORY_TAGS[name] + DIRECTION_TAGS
         if name == "main-roads":
-            manifest["files"][filename]["use"] = "matching only (ciclocarril direction), not routed on"
+            manifest["files"][filename]["use"] = ("ciclocarril direction and rating; last-resort routing layer "
+                                                  "(ways closed to bikes are left out of the graph)")
         if only is not None:
             manifest["files"][filename]["exported_at"] = now
     with open(manifest_path + ".tmp", "w", encoding="utf-8") as fh:

@@ -739,6 +739,20 @@
             border-top: 1px solid #e5e7eb;
         }
 
+        /* "No hay ruta segura" flag: the best safe-graph route still needs a busy main road */
+        #route-no-safe {
+            margin-bottom: 8px;
+            padding: 8px 10px;
+            border-radius: 6px;
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            border-left: 4px solid #dc2626;
+            color: #991b1b;
+            font-size: 12px;
+            line-height: 1.4;
+        }
+        #route-no-safe strong { display: block; font-size: 13px; }
+
         #route-result-info {
             font-size: 13px;
             color: #374151;
@@ -2253,11 +2267,12 @@
         </div>
         <button id="route-calculate-btn" class="ur-btn-primary" style="width:100%;margin-top:8px">Calcular ruta</button>
         <div id="route-result" style="display:none">
+            <div id="route-no-safe" style="display:none"></div>
             <div id="route-result-info"></div>
             <div id="route-comparison" style="display:none">
                 <div class="route-tabs">
                     <button class="route-tab active" data-route="safe">
-                        🚴 Segura
+                        <span id="safe-tab-label">🚴 Segura</span>
                         <span class="route-tab-dist" id="safe-dist"></span>
                         <span class="route-tab-safety" id="safe-safety"></span>
                     </button>

@@ -4,6 +4,41 @@ var TRANSFER_MAX_DISTANCE_M = 25;  // max straight-line length of a transfer edg
 var TRANSFER_WEIGHT = 4;           // cost multiplier per metre walked with the bike
 var TRANSFER_PENALTY_M = 100;      // fixed cost per dismount, in metre-equivalents (added in the pathfinder)
 
+// Busy main roads (trunk/primary/secondary and their _link) are a last resort for the safe route.
+// 1 m of main road costs more than any main-road-free route across Gijón (the longest is
+// ~25 km of streets at weight 3 = 75,000), so A* uses one only when there is no other way, and
+// then takes the fewest main-road metres. A route that uses one is flagged "no safe route".
+var MAIN_ROAD_WEIGHT = 100000;
+var MAIN_ROAD_HIGHWAY_RE = /^(trunk|primary|secondary)(_link)?$/;
+
+// Ways closed to bikes (v0.19). Never added to the safe-routing graph, at any weight, in either
+// direction, in the bike, street or main-road layer. Footways keep their links: walking the bike
+// on a pavement stays allowed, even where the pavement is tagged bicycle=no.
+// Banned when any of: highway=motorway|motorway_link; motorroad=yes; bicycle=no;
+// access=no with no bicycle allowance (bicycle=yes|designated|permissive|destination).
+// access=private (and permit, destination…) stays routable: private service roads, the El Musel
+// port roads and similar would otherwise cut whole areas off the network (v0.19 decision).
+// Tag values are compared lowercase and trimmed. The tags come from scripts/export-network.py.
+var BIKE_ALLOWED_RE = /^(yes|designated|permissive|destination)$/;
+// Ways treated as closed to bikes by name, because OSM has no tag that says so (v0.19). The
+// AS-II's trunk sections inside Gijón carry no motorroad/bicycle/access tag (checked on Overpass,
+// Dec 2026); only its motorway sections are caught by the tag rule. Delete an entry to go back to tags.
+var SAFE_ROUTING_BANNED_NAMES = {
+    'Autovía Oviedo - Gijón/Xixón (Autovía Industrial)': 'AS-II, trunk sections untagged in OSM'
+};
+function safeRoutingIsBannedForBikes(props) {
+    var tag = function (k) { return String(props[k] == null ? '' : props[k]).toLowerCase().trim(); };
+    if (props.name && SAFE_ROUTING_BANNED_NAMES[props.name]) return true;
+    var hw = tag('highway');
+    if (hw === 'motorway' || hw === 'motorway_link') return true;
+    if (tag('motorroad') === 'yes') return true;
+    var bicycle = tag('bicycle');
+    if (bicycle === 'no') return true;
+    var access = tag('access');
+    if (access === 'no' && !BIKE_ALLOWED_RE.test(bicycle)) return true;
+    return false;
+}
+
 // Initialize map centered on Gijón
 // Leaflet.Rotate (optional): enables heading-up rotation during navigation.
 // All user-facing rotation gestures/controls are disabled — only navigation rotates the map.
@@ -1680,10 +1715,23 @@ function routeFetchGraphHopper(profile) {
         });
 }
 
+// "No hay ruta segura" flag in the planner: shown when the safe-graph route still needs a busy
+// main road (route.noSafeRoute). null hides it.
+function routeSetNoSafeFlag(route) {
+    var el = document.getElementById('route-no-safe');
+    if (!el) return;
+    if (!route || !route.noSafeRoute) { el.style.display = 'none'; el.innerHTML = ''; return; }
+    el.innerHTML = '<strong>⚠️ No hay ruta segura para este trayecto</strong>'
+        + 'La única ruta pasa ' + safeRoutingFormatDist(route.mainRoadDist || 0)
+        + ' por vías principales con mucho tráfico (en rojo en el mapa).';
+    el.style.display = 'block';
+}
+
 function routeShowComparison(safe, fast) {
-    // Populate tab labels
+    // Populate tab labels. With no safe route, the safe tab becomes "Ruta menos segura".
+    document.getElementById('safe-tab-label').textContent = safe.noSafeRoute ? '⚠️ Ruta menos segura' : '🚴 Segura';
     document.getElementById('safe-dist').textContent = safe.distKm.toFixed(1) + ' km · ' + safe.durMin + ' min';
-    var safeIcon = safe.score.safePercent >= 70 ? '🟢' : safe.score.safePercent >= 40 ? '🟡' : '🔴';
+    var safeIcon = safe.noSafeRoute ? '🔴' : safe.score.safePercent >= 70 ? '🟢' : safe.score.safePercent >= 40 ? '🟡' : '🔴';
     document.getElementById('safe-safety').textContent = safeIcon + ' ' + safe.score.safePercent + '% protegida';
 
     document.getElementById('fastest-dist').textContent = fast.distKm.toFixed(1) + ' km · ' + fast.durMin + ' min';
@@ -1723,22 +1771,25 @@ function routeSwitchDisplay(route, type) {
     }
     window.currentRoutePolyline = routeLine;
     _routeDisplayed = { route: route, type: type };
+    if (type === 'safe') routeSetNoSafeFlag(route);
 
     // Update result info
-    var label = type === 'safe' ? '🚴 Ruta Segura' : '⚡ Ruta Rápida';
+    var label = type === 'safe' ? (route.noSafeRoute ? '⚠️ Ruta menos segura' : '🚴 Ruta Segura') : '⚡ Ruta Rápida';
     var html = '<strong>' + label + '</strong>'
         + '<div style="margin-top:4px">'
         + '<strong>' + route.distKm.toFixed(1) + ' km</strong> · ' + route.durMin + ' min en bici'
         + '</div>';
 
     if (route.score) {
-        var icon = route.score.safePercent >= 70 ? '🟢' : route.score.safePercent >= 40 ? '🟡' : '🔴';
+        var icon = route.noSafeRoute ? '🔴' : route.score.safePercent >= 70 ? '🟢' : route.score.safePercent >= 40 ? '🟡' : '🔴';
         html += '<div style="margin-top:4px;font-size:12px;color:#374151">'
-            + icon + ' <strong>' + route.score.safePercent + '%</strong> en infraestructura ciclista'
+            + icon + ' <strong>' + route.score.safePercent + '%</strong> en carril bici segregado'
             + '</div>'
             + '<div style="font-size:11px;color:#6b7280;margin-top:2px">'
             + '(' + (route.score.bikeDist / 1000).toFixed(1) + ' km en carril bici de '
-            + (route.score.totalDist / 1000).toFixed(1) + ' km total)</div>';
+            + (route.score.totalDist / 1000).toFixed(1) + ' km total'
+            + (route.score.mainRoadDist ? '; ' + safeRoutingFormatDist(route.score.mainRoadDist) + ' por vías principales' : '')
+            + ')</div>';
     }
 
     document.getElementById('route-result-info').innerHTML = html;
@@ -1902,7 +1953,7 @@ function safeRoutingSnapToNode(lat, lon) {
 
     graph.forEachNode(function (node) {
         var d = node.data;
-        if (!d) return;
+        if (!d || d.mainOnly) return; // nodes only on main roads (v0.18) are never a start or end point
         var dx = d.lat - lat;
         var dy = d.lon - lon;
         var dist = dx * dx + dy * dy;
@@ -1970,14 +2021,16 @@ function safeRoutingPathToCoords(nodePath) {
 
 function safeRoutingScorePath(nodePath) {
     var graph = window.safeRoutingGraph;
-    if (!graph) return { safePercent: 0, bikeDist: 0, totalDist: 0, safeSegments: [], unsafeSegments: [], dismountSegments: [], transferCount: 0 };
+    if (!graph) return { safePercent: 0, bikeDist: 0, totalDist: 0, mainRoadDist: 0, noSafeRoute: false, safeSegments: [], unsafeSegments: [], mainRoadSegments: [], dismountSegments: [], transferCount: 0 };
 
     var bikeDist = 0;
     var totalDist = 0;
-    var safeSegments = [];
-    var unsafeSegments = [];
-    var curSafe = [];
-    var curUnsafe = [];
+    var mainRoadDist = 0;
+    var safeSegments = [];       // segregated lanes (green)
+    var unsafeSegments = [];     // streets, pavements, ciclocarriles on quiet streets, dismounts (orange)
+    var mainRoadSegments = [];   // busy main roads, with or without a painted lane (red)
+    var runsByCls = { safe: safeSegments, unsafe: unsafeSegments, main: mainRoadSegments };
+    var curCls = null, curRun = [];
     var dismountSegments = []; // [{index, from: [lon, lat], to: [lon, lat], distance}] — walk the bike
 
     for (var i = 0; i < nodePath.length - 1; i++) {
@@ -2004,26 +2057,36 @@ function safeRoutingScorePath(nodePath) {
             dismountSegments.push({ index: i, from: fromCoord, to: toCoord, distance: Math.round(edgeDist) });
         }
 
-        if (edgeType === 'bike') {
-            bikeDist += edgeDist;
-            if (curUnsafe.length > 0) { unsafeSegments.push(curUnsafe); curUnsafe = []; }
-            if (fromCoord) curSafe.push(fromCoord);
-            if (i === nodePath.length - 2 && toCoord) curSafe.push(toCoord);
-        } else {
-            if (curSafe.length > 0) { safeSegments.push(curSafe); curSafe = []; }
-            if (fromCoord) curUnsafe.push(fromCoord);
-            if (i === nodePath.length - 2 && toCoord) curUnsafe.push(toCoord);
+        // Protected = segregated lanes only ('bike'). Painted ciclocarriles carry the street's
+        // type ('residential' or 'main'), so they score like the street they lie on.
+        var cls = edgeType === 'bike' ? 'safe' : (edgeType === 'main' ? 'main' : 'unsafe');
+        if (cls === 'safe') bikeDist += edgeDist;
+        // Main-road metres are shown to the rider, so measure them on the ground (cos(lat)),
+        // not with the graph's edge distance
+        if (cls === 'main' && fromCoord && toCoord) {
+            mainRoadDist += Math.hypot((toCoord[1] - fromCoord[1]) * 111320,
+                (toCoord[0] - fromCoord[0]) * 111320 * Math.cos(fromCoord[1] * Math.PI / 180));
         }
+        if (cls !== curCls && curRun.length > 0) {
+            if (fromCoord) curRun.push(fromCoord); // runs join up on the map
+            runsByCls[curCls].push(curRun);
+            curRun = [];
+        }
+        curCls = cls;
+        if (fromCoord) curRun.push(fromCoord);
+        if (i === nodePath.length - 2 && toCoord) curRun.push(toCoord);
     }
-    if (curSafe.length > 0) safeSegments.push(curSafe);
-    if (curUnsafe.length > 0) unsafeSegments.push(curUnsafe);
+    if (curRun.length > 1) runsByCls[curCls].push(curRun);
 
     return {
         safePercent: totalDist > 0 ? Math.round((bikeDist / totalDist) * 100) : 0,
         bikeDist: Math.round(bikeDist),
         totalDist: Math.round(totalDist),
+        mainRoadDist: Math.round(mainRoadDist),
+        noSafeRoute: mainRoadDist > 0,
         safeSegments: safeSegments,
         unsafeSegments: unsafeSegments,
+        mainRoadSegments: mainRoadSegments,
         dismountSegments: dismountSegments,
         transferCount: dismountSegments.length
     };
@@ -2049,6 +2112,24 @@ function calculateRouteDistance(coordinates) {
 
 function estimateRouteDuration(coordinates) {
     return Math.round((calculateRouteDistance(coordinates) / 15) * 60);
+}
+
+// Check (v0.19): ground metres of a path that are ridden (not walked) on a segment of a way closed
+// to bikes. Banned ways are never in the graph, so this only finds something if a link from another
+// layer sits on exactly the same segment. Footway and dismount links are walking, so they don't count.
+function safeRoutingBannedMetres(nodePath) {
+    var banned = window.safeRoutingBannedSegments;
+    if (!banned || !nodePath) return 0;
+    var m = 0;
+    for (var i = 0; i < nodePath.length - 1; i++) {
+        var a = nodePath[i], b = nodePath[i + 1];
+        if (!banned.has(a.id < b.id ? a.id + '|' + b.id : b.id + '|' + a.id)) continue;
+        var link = safeRoutingLinkBetween(window.safeRoutingGraph, a.id, b.id);
+        if (link && (link.data.type === 'pedestrian' || link.data.type === 'dismount')) continue;
+        m += Math.hypot((b.data.lat - a.data.lat) * 111320,
+            (b.data.lon - a.data.lon) * 111320 * Math.cos(a.data.lat * Math.PI / 180));
+    }
+    return Math.round(m);
 }
 
 function calculateSafeRoute(fromLat, fromLon, toLat, toLon) {
@@ -2077,11 +2158,17 @@ function calculateSafeRoute(fromLat, fromLon, toLat, toLon) {
     var steps = safeRoutingBuildSteps(nodePath, coords);
     var distKm = calculateRouteDistance(coords);
     var durMin = Math.round((distKm / 15) * 60);
+    var bannedDist = safeRoutingBannedMetres(nodePath);
+    if (bannedDist > 0) console.error('✗ Route uses ' + bannedDist + ' m of road closed to bikes (should be 0) — see safeRoutingBannedMetres()');
 
     console.log('✓ Route: ' + distKm.toFixed(1) + ' km, ' + score.safePercent + '% safe'
-        + (score.transferCount ? ', ' + score.transferCount + ' dismount(s)' : ''));
+        + (score.transferCount ? ', ' + score.transferCount + ' dismount(s)' : '')
+        + (score.noSafeRoute ? ' — NO SAFE ROUTE: ' + score.mainRoadDist + ' m on busy main roads' : ''));
 
     return {
+        noSafeRoute: score.noSafeRoute,     // the best route still needs a busy main road
+        mainRoadDist: score.mainRoadDist,
+        bannedDist: bannedDist,             // ground metres on ways closed to bikes; always 0 unless something is wrong
         coordinates: coords,
         nodePath: nodePath,
         score: score,
@@ -2337,6 +2424,15 @@ function routeDrawSafeRoute(result) {
         });
     }
 
+    if (result.score.mainRoadSegments) {
+        result.score.mainRoadSegments.forEach(function (coords) {
+            if (coords.length >= 2) {
+                var latlngs = coords.map(function (c) { return [c[1], c[0]]; });
+                L.polyline(latlngs, { color: '#dc2626', weight: 6, opacity: 0.9 }).addTo(routeLine);
+            }
+        });
+    }
+
     routeLine.addTo(map);
 }
 
@@ -2346,6 +2442,7 @@ function routeClearFromMap() {
     _routeDisplayed = null;
     if (routeStartMarker) { map.removeLayer(routeStartMarker); routeStartMarker = null; }
     if (routeEndMarker) { map.removeLayer(routeEndMarker); routeEndMarker = null; }
+    routeSetNoSafeFlag(null);
     document.getElementById('route-result').style.display = 'none';
 }
 
@@ -2437,8 +2534,10 @@ function routeDirectionsTo(lat, lng, name) {
 
     document.getElementById('route-info-btn').addEventListener('click', function () {
         alert('ℹ️ Sobre las opciones de ruta\n\n'
-            + '🚴 Ruta Segura: prioriza carriles bici, sendas ciclables y ciclocarriles. '
+            + '🚴 Ruta Segura: prioriza carriles bici segregados y sendas ciclables, y evita las vías principales con mucho tráfico. '
+            + 'Los ciclocarriles pintados cuentan como la calle por la que van, no como infraestructura protegida. '
             + 'Puede ser más larga pero te mantiene en infraestructura protegida.\n\n'
+            + '⚠️ Si no hay forma de evitar una vía principal, se avisa "No hay ruta segura" y la ruta se muestra como "Ruta menos segura".\n\n'
             + '⚡ Ruta Rápida: el camino más directo. '
             + 'Usa infraestructura ciclista cuando está disponible, pero toma el camino más rápido cuando no.\n\n'
             + 'Elige según tu preferencia: seguridad o velocidad.');
@@ -3234,9 +3333,12 @@ function safeRoutingLoadResidential() {
     });
 }
 
-// Main roads (trunk/primary/secondary): MATCHING ONLY. Passed to safeRoutingMatchCiclocarriles()
-// to give ciclocarriles their direction; never added to the graph, the node map or a route search.
-// If the file is missing, ciclocarriles are matched against streets only (one console warning).
+// Main roads (trunk/primary/secondary). Passed to safeRoutingMatchCiclocarriles() to give
+// ciclocarriles their direction and rating, and (v0.18) added to the graph as the last layer,
+// type 'main', weight MAIN_ROAD_WEIGHT: a last resort, used only when no other route exists.
+// If the file is missing, ciclocarriles are matched against streets only (one console warning)
+// and the graph has no main-road layer. Ways closed to bikes (motorways, motorroad=yes, bicycle=no,
+// access=no, SAFE_ROUTING_BANNED_NAMES) are dropped by safeRoutingBuildGraph() (v0.19).
 function safeRoutingLoadMainRoads() {
     return fetch('data/network/main-roads.geojson')
         .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
@@ -3244,7 +3346,7 @@ function safeRoutingLoadMainRoads() {
             var features = (fc && fc.features ? fc.features : []).filter(function (f) {
                 return f.geometry && f.geometry.type === 'LineString' && f.geometry.coordinates.length >= 2;
             });
-            console.log('✓ Main roads loaded (ciclocarril matching only, not routed on): ' + features.length + ' ways');
+            console.log('✓ Main roads loaded (ciclocarril matching + last-resort routing): ' + features.length + ' ways');
             return features;
         })
         .catch(function (err) {
@@ -3320,7 +3422,7 @@ function safeRoutingDirection(props, edgeType) {
 // direction only makes a route longer; a missed one-way sends riders against the flow) but is flagged weak:
 // these are mostly lanes along main roads.
 // Candidate roads: streets.geojson, the road ways inside the bike data, and main-roads.geojson
-// (trunk/primary/secondary, MATCHING ONLY: never added to the graph or any route search).
+// (trunk/primary/secondary; since v0.18 also a last-resort graph layer, see initSafeRouting()).
 // The result is written as plain tags on a per-segment copy of the lane (oneway,
 // oneway:bicycle), so the graph build reads it with the same safeRoutingDirection() logic.
 // Unmatched segments stay two-way. Segregated lanes and sendas are not touched.
@@ -3335,7 +3437,7 @@ function safeRoutingIsCiclocarril(props) {
 }
 
 // infra: bike-infrastructure features; streets: streets.geojson features;
-// mainRoads: main-roads.geojson features (matching only; [] if the file is missing).
+// mainRoads: main-roads.geojson features ([] if the file is missing); read here for matching only.
 // Returns a new feature list for the graph: ciclocarriles replaced by direction-tagged
 // segments, everything else unchanged. Details on window.safeRoutingCiclocarrilMatch.
 function safeRoutingMatchCiclocarriles(infra, streets, mainRoads) {
@@ -3363,7 +3465,7 @@ function safeRoutingMatchCiclocarriles(infra, streets, mainRoads) {
         var p = f.properties || {};
         if (!safeRoutingIsCiclocarril(p) && CICLOCARRIL_ROAD_RE.test(String(p.highway || ''))) addRoad(f, 'bike-data');
     });
-    // Main roads: geometry for matching only, the features themselves never reach the graph
+    // Main roads: geometry for matching only here (the graph gets them separately, as its last layer)
     (mainRoads || []).forEach(function (f) { addRoad(f, 'main-road'); });
 
     function distToSeg(p, s) {
@@ -3375,7 +3477,7 @@ function safeRoutingMatchCiclocarriles(infra, streets, mainRoads) {
     var out = [], segInfo = [];
     var sum = { segments: 0, matched: 0, oneway: 0, contraflow: 0, twoway: 0, unmatched: 0,
                 metres: 0, onewayM: 0, contraflowM: 0, twowayM: 0, unmatchedM: 0, weak: 0, weakM: 0,
-                mainRoadWays: (mainRoads || []).length, viaMainRoad: 0, viaMainRoadM: 0 };
+                mainRoadWays: (mainRoads || []).length, viaMainRoad: 0, viaMainRoadM: 0, onMain: 0, onMainM: 0 };
 
     infra.forEach(function (f) {
         var props = f.properties || {};
@@ -3386,7 +3488,7 @@ function safeRoutingMatchCiclocarriles(infra, streets, mainRoads) {
                 var len = Math.hypot(b[0] - a[0], b[1] - a[1]);
                 var lx = (b[0] - a[0]) / (len || 1), ly = (b[1] - a[1]) / (len || 1);
                 var n = Math.max(1, Math.floor(len / CICLOCARRIL_SAMPLE_M));
-                var votes = {}, samplesMatched = 0, best = null;
+                var votes = {}, classVotes = {}, samplesMatched = 0, best = null;
                 for (var k = 0; k < n; k++) {
                     var t = (k + 0.5) / n, p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
                     var cx = Math.floor(p[0] / CELL), cy = Math.floor(p[1] / CELL), hit = null, hitD = CICLOCARRIL_MATCH_M;
@@ -3407,8 +3509,15 @@ function safeRoutingMatchCiclocarriles(infra, streets, mainRoads) {
                     var cf = dir.contraflow ? ((dir.contraflow === 'forward') === hit.aligned ? 'forward' : 'reverse') : null;
                     var key = cf ? 'contra-' + cf : (fwd && rev ? 'both' : (fwd ? 'fwd' : 'rev'));
                     votes[key] = (votes[key] || 0) + 1;
+                    var cls = MAIN_ROAD_HIGHWAY_RE.test(String(hit.s.props.highway || '')) ? 'main' : 'quiet';
+                    classVotes[cls] = (classVotes[cls] || 0) + 1;
                     if (!best || hit.d < best.d) best = hit;
                 }
+
+                // Road class: a painted lane is rated as the road it lies on (majority of the
+                // matched points; a tie goes to main). Unmatched segments are rated as a quiet street.
+                var mainVotes = classVotes.main || 0, quietVotes = classVotes.quiet || 0;
+                var roadClass = (mainVotes > 0 && mainVotes >= quietVotes) ? 'main' : 'quiet';
 
                 var keys = Object.keys(votes), win = null;
                 keys.forEach(function (key) {
@@ -3421,7 +3530,8 @@ function safeRoutingMatchCiclocarriles(infra, streets, mainRoads) {
                                  ciclocarril_match: win ? (win === 'both' ? 'twoway' : (win.indexOf('contra') === 0 ? 'contraflow' : 'oneway')) : 'none',
                                  matched_osm_id: best ? (best.s.props.osm_id || best.s.props['@id'] || null) : null,
                                  matched_name: best ? (best.s.props.name || null) : null,
-                                 matched_source: best ? best.s.src : null };
+                                 matched_source: best ? best.s.src : null,
+                                 road_class: roadClass };
                 if (win === 'fwd') segProps.oneway = 'yes';
                 else if (win === 'rev') segProps.oneway = '-1';
                 else if (win === 'contra-reverse') { segProps.oneway = 'yes'; segProps['oneway:bicycle'] = 'no'; }
@@ -3432,8 +3542,10 @@ function safeRoutingMatchCiclocarriles(infra, streets, mainRoads) {
                                samples: n, samplesMatched: samplesMatched, match: segProps.ciclocarril_match,
                                weak: !!win && samplesMatched < CICLOCARRIL_WEAK_SHARE * n,
                                oneway: segProps.oneway, street: segProps.matched_name, osm_id: segProps.matched_osm_id,
-                               source: segProps.matched_source, highway: best ? (best.s.props.highway || null) : null });
+                               source: segProps.matched_source, highway: best ? (best.s.props.highway || null) : null,
+                               roadClass: roadClass });
                 sum.segments++; sum.metres += len;
+                if (roadClass === 'main') { sum.onMain++; sum.onMainM += len; }
                 if (segInfo[segInfo.length - 1].weak) { sum.weak++; sum.weakM += len; }
                 if (segProps.matched_source === 'main-road') { sum.viaMainRoad++; sum.viaMainRoadM += len; }
                 if (segProps.ciclocarril_match === 'none') { sum.unmatched++; sum.unmatchedM += len; }
@@ -3446,14 +3558,15 @@ function safeRoutingMatchCiclocarriles(infra, streets, mainRoads) {
             }
         });
     });
-    ['metres', 'onewayM', 'contraflowM', 'twowayM', 'unmatchedM', 'weakM', 'viaMainRoadM'].forEach(function (k) { sum[k] = Math.round(sum[k]); });
+    ['metres', 'onewayM', 'contraflowM', 'twowayM', 'unmatchedM', 'weakM', 'viaMainRoadM', 'onMainM'].forEach(function (k) { sum[k] = Math.round(sum[k]); });
     window.safeRoutingCiclocarrilMatch = { summary: sum, segments: segInfo };
     console.log('Ciclocarriles: ' + sum.segments + ' segments (' + sum.metres + ' m), matched ' + sum.matched
         + ' — one-way ' + sum.oneway + ' (' + sum.onewayM + ' m), contraflow ' + sum.contraflow
         + ', two-way ' + sum.twoway + ' (' + sum.twowayM + ' m); unmatched ' + sum.unmatched
         + ' (' + sum.unmatchedM + ' m, kept two-way); weak matches ' + sum.weak + ' (' + sum.weakM
         + ' m, < half the points matched); nearest road a main road for ' + sum.viaMainRoad + ' ('
-        + sum.viaMainRoadM + ' m; ' + sum.mainRoadWays + ' main-road ways loaded) — see window.safeRoutingCiclocarrilMatch');
+        + sum.viaMainRoadM + ' m; ' + sum.mainRoadWays + ' main-road ways loaded); rated as a main road '
+        + sum.onMain + ' (' + sum.onMainM + ' m), the rest as quiet streets — see window.safeRoutingCiclocarrilMatch');
     return out;
 }
 
@@ -3509,23 +3622,65 @@ function safeRoutingBuildGraph(layers) {
     // direction is a separate link, so a direction only exists if some layer made it legal.
     // On a tie the link already there stays.
     var merge = { shared: 0, cheaperKept: 0, lastType: {} };
+    // main-roads.geojson layer: links added, links that met an existing link (and which one stayed)
+    var mainLayer = { added: 0, shared: 0, existingKept: 0, mainKept: 0, onlyNodes: 0 };
     function addLinkKeepCheaper(fromId, toId, data) {
         var existing = graph.getLink(fromId, toId);
-        if (!existing) { graph.addLink(fromId, toId, data); return; }
+        if (!existing) { graph.addLink(fromId, toId, data); if (data.mainRoadFile) mainLayer.added++; return; }
         merge.shared++;
         merge.lastType[fromId + '>' + toId] = data.type; // what "last loaded wins" would have kept
         var oldCost = existing.data.weight * existing.data.distance;
         var newCost = data.weight * data.distance;
         if (newCost !== oldCost) merge.cheaperKept++;
+        if (data.mainRoadFile) { mainLayer.shared++; if (newCost < oldCost) mainLayer.mainKept++; else mainLayer.existingKept++; }
         if (newCost < oldCost) graph.addLink(fromId, toId, data);
     }
 
-    function processFeatures(features, edgeType, weight) {
+    var roadClassMetres = { mainRoad: 0, mainCiclocarril: 0, quietCiclocarril: 0, mainRoadFile: 0 };
+    // Ways closed to bikes, left out (v0.19). Segment keys use node ids from nodeMap when the
+    // node exists (shared with a kept way), so safeRoutingBannedMetres() can spot reuse.
+    var banned = { ways: 0, metres: 0, links: 0, byLayer: {}, segKeys: [] };
+    function addBanned(f, layerType) {
+        var props = f.properties || {};
+        var dir = safeRoutingDirection(props, layerType === 'main' ? 'main' : layerType);
+        var perSeg = (dir.forward ? 1 : 0) + (dir.reverse ? 1 : 0);
+        var g = f.geometry || {};
+        var lines = g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
+        var m = 0, l = 0;
+        lines.forEach(function (c) {
+            for (var i = 0; i < c.length - 1; i++) {
+                var ka = safeRoutingNodeKey(c[i][0], c[i][1]), kb = safeRoutingNodeKey(c[i + 1][0], c[i + 1][1]);
+                if (ka === kb) continue;
+                m += Math.hypot((c[i + 1][1] - c[i][1]) * 111320,
+                    (c[i + 1][0] - c[i][0]) * 111320 * Math.cos(c[i][1] * Math.PI / 180));
+                l += perSeg;
+                banned.segKeys.push([ka, kb]);
+            }
+        });
+        banned.ways++; banned.metres += m; banned.links += l;
+        var b = banned.byLayer[layerType] || (banned.byLayer[layerType] = { ways: 0, metres: 0, links: 0 });
+        b.ways++; b.metres += m; b.links += l;
+    }
+
+    function processFeatures(features, layerType, layerWeight) {
         features.forEach(function (f) {
             var geom = f.geometry;
             if (!geom) return;
 
             var props = f.properties || {};
+            // Closed to bikes: no link at any weight in this layer (footways are walking, kept)
+            if (layerType !== 'pedestrian' && safeRoutingIsBannedForBikes(props)) { addBanned(f, layerType); return; }
+            // Effective rating. Pavements (footways) keep their own rating.
+            //  - busy main road (trunk/primary/secondary, _link), with or without a painted lane, in any
+            //    non-pedestrian layer → 'main', MAIN_ROAD_WEIGHT, 0% protected
+            //  - painted ciclocarril → the road it lies on: 'main' as above, else the quiet street
+            //    rating ('residential', weight 3); its ciclocarril flag and direction are kept
+            //  - everything else in the bike layer (segregated lanes, sendas) stays 'bike', weight 1
+            var edgeType = layerType, weight = layerWeight;
+            var isMain = layerType !== 'pedestrian'
+                && (MAIN_ROAD_HIGHWAY_RE.test(String(props.highway || '')) || props.road_class === 'main');
+            if (isMain) { edgeType = 'main'; weight = MAIN_ROAD_WEIGHT; }
+            else if (props.ciclocarril && layerType === 'bike') { edgeType = 'residential'; weight = 3; }
             var dir = safeRoutingDirection(props, edgeType);
             var twoWayOverride = edgeType === 'bike' && props['@id'] && SAFE_ROUTING_TWO_WAY_OVERRIDES[props['@id']];
             if (twoWayOverride) {
@@ -3556,9 +3711,19 @@ function safeRoutingBuildGraph(layers) {
 
                     var edgeData = { weight: weight, distance: dist, type: edgeType, lanes: lanes, highway: highway, name: name };
                     if (props.ciclocarril) edgeData.ciclocarril = true;
+                    if (layerType === 'main') edgeData.mainRoadFile = true;
+                    if (props.ciclocarril) roadClassMetres[isMain ? 'mainCiclocarril' : 'quietCiclocarril'] += dist;
+                    else if (layerType === 'main') roadClassMetres.mainRoadFile += dist;
+                    else if (isMain) roadClassMetres.mainRoad += dist;
 
-                    if (!graph.getNode(from.id)) graph.addNode(from.id, { lat: from.lat, lon: from.lon });
-                    if (!graph.getNode(to.id)) graph.addNode(to.id, { lat: to.lat, lon: to.lon });
+                    // Nodes that only main-roads.geojson brings in are marked mainOnly: they are never
+                    // a snap target or a dismount landing point (the main-road layer is loaded last)
+                    [from, to].forEach(function (n) {
+                        if (graph.getNode(n.id)) return;
+                        var nd = { lat: n.lat, lon: n.lon };
+                        if (layerType === 'main') { nd.mainOnly = true; mainLayer.onlyNodes++; }
+                        graph.addNode(n.id, nd);
+                    });
 
                     // A* runs oriented: a link only exists in the directions that are legal to ride.
                     // The against-arrow link of a legal bike contraflow carries contraflow: true.
@@ -3593,6 +3758,29 @@ function safeRoutingBuildGraph(layers) {
     console.log('Two-way overrides applied: ' + overridesApplied.length + ' of ' + overrideIds.length
         + (missing.length ? ' (not found in the bike data: ' + missing.join(', ') + ')' : ''));
     window.safeRoutingTwoWayOverridesApplied = overridesApplied.slice();
+    console.log('Road ratings: ciclocarril rated main road ' + Math.round(roadClassMetres.mainCiclocarril)
+        + ' m, ciclocarril rated quiet street ' + Math.round(roadClassMetres.quietCiclocarril)
+        + ' m, other main-road ways in the bike data ' + Math.round(roadClassMetres.mainRoad)
+        + ' m, main-roads.geojson ' + Math.round(roadClassMetres.mainRoadFile) + ' m (weight ' + MAIN_ROAD_WEIGHT + ')');
+    window.safeRoutingRoadRatings = roadClassMetres;
+    console.log('Main roads in graph: ' + mainLayer.added + ' links added from main-roads.geojson (weight '
+        + MAIN_ROAD_WEIGHT + '), ' + mainLayer.onlyNodes + ' new nodes only on main roads; '
+        + mainLayer.shared + ' main-road links met an existing link: existing (cheaper or equal) kept on '
+        + mainLayer.existingKept + ', main road kept on ' + mainLayer.mainKept
+        + ' (all layers: cheaper link kept on ' + merge.cheaperKept + ' of ' + merge.shared + ' shared links)');
+    window.safeRoutingMainRoadLayer = mainLayer;
+    var bannedSet = new Set();
+    banned.segKeys.forEach(function (k) {
+        var a = nodeMap[k[0]], b = nodeMap[k[1]];
+        if (!a || !b) return; // a node only the banned way had: not in the graph at all
+        bannedSet.add(a.id < b.id ? a.id + '|' + b.id : b.id + '|' + a.id);
+    });
+    window.safeRoutingBannedSegments = bannedSet;
+    console.log('Closed to bikes (not in graph): ' + banned.ways + ' ways, ' + Math.round(banned.metres)
+        + ' m, ' + banned.links + ' links removed (' + Object.keys(banned.byLayer).map(function (k) {
+            var b = banned.byLayer[k]; return k + ' ' + b.ways + ' ways / ' + Math.round(b.metres) + ' m / ' + b.links + ' links';
+        }).join(', ') + ')');
+    window.safeRoutingBanned = { ways: banned.ways, metres: Math.round(banned.metres), links: banned.links, byLayer: banned.byLayer };
 
     return { graph: graph, nodeMap: nodeMap, nodeCount: nodeCount };
 }
@@ -3665,10 +3853,19 @@ function safeRoutingAddTransfers(graph) {
     var BIKE = 1, PEDESTRIAN = 2, RESIDENTIAL = 4;
     var bits = { bike: BIKE, pedestrian: PEDESTRIAN, residential: RESIDENTIAL };
 
-    // Which edge types touch each node (snapshot before any transfer is added)
+    // Which edge types touch each node (snapshot before any transfer is added).
+    // Ciclocarril and main-road links from the bike data are rated as streets / main roads for
+    // routing, but here they keep their earlier class (lane nodes that get transfers), so the
+    // network stays joined exactly as before: a ciclocarril's nodes rarely coincide with OSM nodes.
+    // Links from main-roads.geojson (mainRoadFile) give no class at all: a node only on a main
+    // road is neither a transfer source nor a landing point, so a dismount never lands on a main
+    // road unless that node is also on a street or footway (then it lands on that street/footway
+    // node at the same weight and penalty as any other).
     var flags = {};
     graph.forEachLink(function (link) {
-        var b = bits[link.data && link.data.type] || 0;
+        var d = link.data || {};
+        if (d.mainRoadFile) return;
+        var b = (d.ciclocarril || d.type === 'main') ? BIKE : (bits[d.type] || 0);
         flags[link.fromId] = (flags[link.fromId] || 0) | b;
         flags[link.toId] = (flags[link.toId] || 0) | b;
     });
@@ -3701,13 +3898,17 @@ function safeRoutingAddTransfers(graph) {
         }
     });
 
-    // True if a and b are already joined by a path of 2 edges or fewer
+    // True if a and b are already joined by a path of 2 edges or fewer. Links from
+    // main-roads.geojson don't count: a 100,000-weight hop is no substitute for a dismount,
+    // and ignoring them keeps the transfer set exactly as without the main roads.
     function withinTwoHops(aId, bId) {
         var near = false;
-        graph.forEachLinkedNode(aId, function (n1) {
+        graph.forEachLinkedNode(aId, function (n1, l1) {
             if (near) return true;
+            if (l1.data && l1.data.mainRoadFile) return;
             if (n1.id === bId) { near = true; return true; }
-            graph.forEachLinkedNode(n1.id, function (n2) {
+            graph.forEachLinkedNode(n1.id, function (n2, l2) {
+                if (l2.data && l2.data.mainRoadFile) return;
                 if (n2.id === bId) { near = true; return true; }
             });
             if (near) return true;
@@ -3794,12 +3995,12 @@ function initSafeRouting() {
         safeRoutingLoadResidential(),
         safeRoutingLoadPedestrian(),
         safeRoutingLoadManifest(),
-        safeRoutingLoadMainRoads()      // matching only — see safeRoutingMatchCiclocarriles()
+        safeRoutingLoadMainRoads()      // ciclocarril matching + last-resort graph layer
     ]).then(function (results) {
         var infra = results[0] || [];
         var streets = results[1] || [];
         var footways = results[2] || [];
-        var mainRoads = results[4] || []; // never passed to safeRoutingBuildGraph()
+        var mainRoads = results[4] || [];
 
         window.bikeInfrastructure = { type: 'FeatureCollection', features: infra };
         window.residentialStreets = { type: 'FeatureCollection', features: streets };
@@ -3813,11 +4014,18 @@ function initSafeRouting() {
         try {
             // Ciclocarriles take the direction of the street they lie on (graph copy only;
             // window.bikeInfrastructure and the map layers keep the original features)
-            var infraForGraph = safeRoutingMatchCiclocarriles(infra, streets, mainRoads);
+            // Motorways (exported since v0.19 only so the graph can see and refuse them) are not
+            // matching candidates, so ciclocarril direction and rating stay as before
+            var infraForGraph = safeRoutingMatchCiclocarriles(infra, streets, mainRoads.filter(function (f) {
+                return !/^motorway(_link)?$/.test(String((f.properties || {}).highway || ''));
+            }));
             var result = safeRoutingBuildGraph([
                 { features: infraForGraph, type: 'bike', weight: 1 },
                 { features: footways, type: 'pedestrian', weight: 2 },
-                { features: streets, type: 'residential', weight: 3 }
+                { features: streets, type: 'residential', weight: 3 },
+                // Busy main roads, last resort (v0.18): loaded last so the cheaper lane/street/footway
+                // link always stays on a shared segment. Their nodes are marked mainOnly (not snapped to)
+                { features: mainRoads, type: 'main', weight: MAIN_ROAD_WEIGHT }
             ]);
             if (result) {
                 window.safeRoutingGraph = result.graph;

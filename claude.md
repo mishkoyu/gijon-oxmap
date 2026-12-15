@@ -461,13 +461,14 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
   - `data/network/streets.geojson`: highway=residential, tertiary, unclassified, living_street, pedestrian, service
   - `data/network/footways.geojson`: highway=footway, path, cycleway
   - `data/network/manifest.json`: export date, feature counts, bbox
-- Properties kept: `osm_id, highway, name, oneway, lanes, maxspeed, access, bicycle` (null when missing).
+- Properties kept: `osm_id, highway, name, oneway, lanes, maxspeed, access, bicycle` (null when missing). **Since v0.19** streets also keep `motorroad` and `motorcar` (`KEEP_TAGS`); footways keep the old list (`FOOTWAY_TAGS`). `ACCESS_TAGS` (`motorroad, bicycle, access, motorcar, highway`) are the tags the banned-for-bikes rule reads.
 - **Direction tags (v0.12), written only when present:** `oneway:bicycle`, `junction`, `cycleway`, `cycleway:left`, `cycleway:right`, `cycleway:both`, `cycleway:left:oneway`, `cycleway:right:oneway`, `cycleway:both:oneway`. The `opposite` / `opposite_lane` / `opposite_track` variants are values of these keys. The list is `DIRECTION_TAGS` in the script, and the manifest records every tag kept under `tags`.
 - **Re-exported 2026-12-14** with these tags. `streets.geojson` is 3.3 MB (198 ways with `junction`) and `footways.geojson` 2.9 MB; the feature counts (8,093 / 8,030) are unchanged. `data/cycling-lanes.geojson` carries its own OSM `cycleway` / `junction` tags.
 - On failure it exits with an error and leaves the existing files untouched. It uses the standard library only.
 - **Run by hand** from the repo root (`python scripts/export-network.py`) and commit the output. There is no scheduled job. The first export (Dec 2026) has 8,093 street ways and 8,030 footway ways, about 6 MB uncompressed.
-- **Main roads, matching only (v0.15):** `data/network/main-roads.geojson` holds highway=trunk, primary and secondary, with their `_link` variants. It keeps only `osm_id`, `highway`, `name` and `oneway` (`MAIN_ROAD_TAGS`), plus the direction tags.
-  - `map.js` uses it only to give ciclocarriles their direction. It is never added to the graph, the node map or a route search.
+- **Main roads (v0.15, in the graph since v0.18):** `data/network/main-roads.geojson` holds highway=trunk, primary and secondary, with their `_link` variants, and **since v0.19 (export script only, not yet re-exported)** also motorway and motorway_link, so map.js can see and refuse them. It keeps only `osm_id`, `highway`, `name` and `oneway`, plus `motorroad`, `bicycle`, `access` and `motorcar` since v0.19 (`MAIN_ROAD_TAGS`), plus the direction tags.
+  - **To re-export with the v0.19 tags (by hand, from the repo root):** `python scripts/export-network.py --only streets,main-roads`. Footways are left untouched. Commit `data/network/streets.geojson`, `main-roads.geojson` and `manifest.json`.
+  - `map.js` uses it to match ciclocarriles: their direction (v0.15) and, since v0.17, their road rating (main road or quiet street). Since v0.18 it is also the last layer of the safe-routing graph, as a last resort (see "Main roads in the graph (v0.18)" below).
   - `python scripts/export-network.py --only main-roads` fetches and writes just this file, leaving `streets.geojson` and `footways.geojson` alone. The manifest keeps the other files' entries and its `exported_at`, and records the new file with its own `exported_at`, `tags` and `use`. A plain run writes all three files.
   - **Exported 2026-12-14** (`exported_at` 2026-12-14T11:35:03Z): 882 ways (trunk 219, trunk_link 58, primary 292, primary_link 8, secondary 303, secondary_link 2), 254 KB. If the file is missing, the page logs one warning and matches ciclocarriles against streets only.
 
@@ -551,6 +552,47 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
   - Console: "Link merge: N links added by more than one layer, cheaper link kept on M, type changed on K (vs last-loaded: …)". The stats are in `window.safeRoutingLinkMerge`.
   - **Dec 2026 data:** 7,359 shared links, the cheaper link kept on 6,864, and a type change on 6,742 (pedestrian→bike 6,514, residential→bike 108, residential→pedestrian 120). All 3,441 segments of `cycling-lanes.geojson` are now `bike`; before, only 132 were.
 - OSM `highway=cycleway` ways are also in `footways.geojson`, as `pedestrian`. Where the same way is in `cycling-lanes.geojson` (254 of its 268 ways), the bike link wins. Cycleways that exist only in footways stay `pedestrian` and don't count as protected.
+- **Road ratings (v0.17).** Only segregated lanes are protected. The rating is set per feature in `processFeatures()` inside `safeRoutingBuildGraph()`:
+
+  | What | Edge type | Weight | Counts as protected |
+  |---|---|---|---|
+  | Segregated lanes (`cycling-lanes.geojson`) and sendas | `bike` | 1 | yes |
+  | Ciclocarril on a quiet street (residential, tertiary, unclassified, living_street, service), on a two-way street, or unmatched | `residential` | 3 | no |
+  | Busy main road (trunk/primary/secondary and `_link`), with or without a painted ciclocarril | `main` | `MAIN_ROAD_WEIGHT` (100,000) | no |
+  | Footways (pavements) | `pedestrian` | 2 | no (unchanged) |
+
+  - **Ciclocarril class:** `safeRoutingMatchCiclocarriles()` adds `road_class` (`main` / `quiet`) to each segment. It is the majority over the matched sample points, by whether the matched road's `highway` matches `MAIN_ROAD_HIGHWAY_RE`. A tie goes to `main`, and unmatched segments are `quiet`. The direction logic and its output are unchanged. Ciclocarril links keep `ciclocarril: true` and their one-way/contraflow links.
+  - **Main roads in the graph:** these are the ciclocarril segments rated `main` and any non-pedestrian feature whose `highway` is a main road. Today that is the two Avenida de José Manuel Palacio ways in `cycling-lanes.geojson` (secondary, `cycleway=shared_lane`): 4 segments that used to be `bike`. Since v0.18 `main-roads.geojson` is in the graph too (next bullet).
+  - **Why 100,000:** 1 m of main road costs more than the longest main-road-free route across Gijón (about 25 km of streets at weight 3 = 75,000). So A* only uses a main road when there is no other way, and then takes the fewest main-road metres. Floating-point totals stay far below precision limits (about 10⁹ for a long route).
+  - **Transfers:** `safeRoutingAddTransfers()` still treats ciclocarril and `main` links from the bike data as lane nodes (transfer sources), so the transfer set is exactly as in v0.16 (8,130 transfers). Links from `main-roads.geojson` are handled separately (next bullet).
+  - **Console:** the ciclocarril line ends with "rated as a main road N (M m), the rest as quiet streets". A new line reads "Road ratings: ciclocarril rated main road … m, ciclocarril rated quiet street … m, other main-road ways … m (weight 100000)". These metres use the graph's raw-degree edge distance. `window.safeRoutingRoadRatings` holds the same figures.
+  - **Dec 2026 data:** 102 ciclocarril segments (8,445 m) rated main, 57 (4,673 m) rated quiet. In the graph that is 103 `main` + 71 `residential` ciclocarril links.
+- **No safe route flag (v0.17).**
+  - `safeRoutingScorePath()` returns `mainRoadDist` (ground metres, with cos(lat)), `noSafeRoute` (`mainRoadDist > 0`) and `mainRoadSegments`. `calculateSafeRoute()` copies `noSafeRoute` and `mainRoadDist` onto the route.
+  - `safePercent` = `bike` metres / total metres (graph distance, as before), so a ciclocarril on a quiet street scores exactly like the street.
+  - **Map:** green = segregated lane, orange = everything else, red (`#dc2626`) = main road. Consecutive runs now share their joining point, so there is no gap between colours.
+  - **Planner:** `routeSetNoSafeFlag(route)` shows `#route-no-safe` above the result: "⚠️ No hay ruta segura para este trayecto", plus the main-road metres. The safe tab's label (`#safe-tab-label`) becomes "⚠️ Ruta menos segura" with its % and a 🔴 icon, and the result title reads the same. The ⚡ fast tab is unchanged. The flag is set by `routeSwitchDisplay()` for the safe route, stays while the fast tab is viewed, and is cleared by `routeClearFromMap()`.
+  - The "?" route info text now says painted ciclocarriles count as the street and explains the flag.
+  - Navigation code is unchanged. It still starts from the route type `'safe'`.
+- **Main roads in the graph (v0.18).** `initSafeRouting()` passes `main-roads.geojson` to `safeRoutingBuildGraph()` as a fourth, last layer: `{type: 'main', weight: MAIN_ROAD_WEIGHT}`. The links carry `mainRoadFile: true`.
+  - **Direction:** the same `safeRoutingDirection(props, 'main')` as streets. One-way is respected, `oneway=no` is two-way, roundabouts are one-way unless tagged otherwise, and bike contraflow tags apply. Contraflow links: 27 → 34.
+  - **Shared segments:** `addLinkKeepCheaper()` as before. The layer is loaded last, and at 100,000 it can never win: 14 main-road links met an existing link (the two Palacio ways from the bike data, plus 10 shared with footways or streets), and the existing link stayed on all 14.
+  - **Snapping:** the 1,897 nodes that only the main-road layer brings in are marked `node.data.mainOnly`, and `safeRoutingSnapToNode()` skips them. So start and end points snap exactly as in v0.17. Without this, 13 of the 300 scan trips would snap to a main-road node and 19 would be flagged instead of 9.
+  - **Transfers:** `mainRoadFile` links give a node no class, so a main-road-only node is never a transfer source or landing point. `withinTwoHops()` ignores them, so the transfer set is identical to v0.17 (8,130, same pairs). 554 transfers touch a node that has a `main` link (230 before, all main-rated ciclocarril nodes); 396 of them touch a `main-roads.geojson` link, always at a node that is also on a street, footway or lane; 0 land on a main-road-only node. A dismount has the same weight (4) and 100 m penalty wherever it lands, so a transfer onto a main road is never cheaper than one onto a street.
+  - **Transfers over a main-road segment:** 33 transfers join two nodes that a main-road link already joined. `graph.addLink()` replaced those 33 main-road links with the dismount (which is far cheaper), so walking the bike along those ≤25 m no longer counts as main road.
+  - **Console:** "Main roads in graph: 3666 links added from main-roads.geojson (weight 100000), 1897 new nodes only on main roads; 14 main-road links met an existing link: existing (cheaper or equal) kept on 14, main road kept on 0 (all layers: cheaper link kept on 6874 of 7373 shared links)". `window.safeRoutingMainRoadLayer` holds the counts. The "Road ratings" line adds "main-roads.geojson 93592 m".
+  - **Fast route:** `routeFetchGraphHopper()` never reads the safe-routing graph, so it cannot use these links.
+- **Ways closed to bikes (v0.19).** `safeRoutingIsBannedForBikes(props)` (top of `map.js`). A way is banned when any of these holds:
+  - `highway=motorway|motorway_link`
+  - `motorroad=yes`
+  - `bicycle=no`
+  - `access=no` and `bicycle` is not `yes|designated|permissive|destination` (`BIKE_ALLOWED_RE`). `access=private`, `permit` and `destination` are **not** banned (decision 2026-12-15: banning `private` cut off the El Musel port and other areas).
+  - its `name` is in `SAFE_ROUTING_BANNED_NAMES`. Today that is only "Autovía Oviedo - Gijón/Xixón (Autovía Industrial)" (AS-II): its trunk sections inside Gijón have **no** `motorroad`, `bicycle` or `access` tag in OSM (checked on Overpass, Dec 2026; some carry only `foot=no`), so the tag rule alone would leave them routable. Delete the entry to go back to tags only.
+  - **Where it applies:** in `processFeatures()`, for the bike, street and main-road layers. A banned feature adds no node and no link, at any weight, in either direction. Footways are never banned (walking the bike is allowed even on a `bicycle=no` pavement), and other ways that share the banned way's nodes keep their links. Because banned ways add no nodes, they can't be snap targets or transfer landing points.
+  - **Ciclocarril matching** gets the main roads without motorways, so ciclocarril direction and rating are unchanged (159 segments, one-way 143, two-way 11, unmatched 2, 102 rated main).
+  - **Console:** "Closed to bikes (not in graph): N ways, M m, L links removed (residential … / main …)". L counts the per-direction links the ways would have added. `window.safeRoutingBanned` holds the counts.
+  - **Route check:** `safeRoutingBannedMetres(nodePath)` sums the ground metres of a path ridden (not walked: pedestrian and dismount links don't count) on a segment of a banned way, using `window.safeRoutingBannedSegments` (node-id pairs). `calculateSafeRoute()` puts it on `route.bannedDist` and logs a console error if it is above 0. In every test it was 0.
+  - **Effect (Dec 2026 data with the new tags):** 309 ways, 100 km, 2,125 links left out: 37 street ways (3.5 km: 23 `access=no`, 14 `bicycle=no`; mostly service roads and pedestrian streets, such as an `access=no` service road of Avenida de la Costa, Calle Claudio Alvargonzález and the `bicycle=no` stretches of Paseo del Muelle and Tránsito de las Ballenas) and 272 main-road ways (96.6 km: 240 motorway/motorway_link, 32 AS-II trunk sections). The street ways already carry `access`/`bicycle` in the committed data, so they are left out before any re-export.
 
 **Connectivity diagnostic:** `safeRoutingComputeComponents()` runs after the build (BFS, ignoring direction). It logs the component count, the largest component's share, and the 5 smallest components with a sample lat/lon. The result is on `window.safeRoutingComponents` (`components` sorted largest first with `sample: [lat, lon]`, and `componentOf[nodeId]`).
 
@@ -581,7 +623,7 @@ Vector layers are looked up via `map._targets`. So bike lanes and bus routes ope
 
 **Status since v0.16:** the OSM lane nodes are now bike nodes (6,879, was 3,600), so the transfer step gives them transfers too.
 - 8,130 transfers (bike→street 2,430, bike→footway 5,700), with 2,172 bike nodes getting none.
-- 102 components, largest 98.5%.
+- 102 components, largest 98.5%. **Since v0.18** (main roads in the graph): 88,526 nodes, 204,406 links, still 8,130 transfers, **70 components, largest 99.1%**. **Since v0.19** (ways closed to bikes left out): 88,357 nodes, 204,026 links, 8,130 transfers, **83 components, largest 98.7%**.
 
 **Status before v0.16 (Dec 2026 export):**
 - 4,007 transfers (bike→street 741, bike→footway 3,266), all 25 m or shorter
@@ -1259,6 +1301,118 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
   No new console errors on load or on start; the only ones are the localhost CORS and favicon errors seen before.
 
+**v0.19 - Roads Closed to Bikes Left Out of the Safe-Routing Graph (December 2026)**
+- Ways closed to bikes are never in the graph, at any weight (section 10, "Ways closed to bikes (v0.19)"). Trunk and primary roads without a ban stay main roads at 100,000. Other weights, the fast route, the GraphHopper request, the snapping rule, the GPS and navigation are unchanged.
+- **Export:** `scripts/export-network.py` now keeps `motorroad`, `bicycle`, `access`, `motorcar` and `highway` for streets and main roads, and adds motorway/motorway_link to main roads. Retry, tiling and leave-untouched-on-failure are unchanged. **Not run yet.** By hand: `python scripts/export-network.py --only streets,main-roads`.
+- **The AS-II is banned by name, not by tag:** OSM gives its trunk sections no bike-related tag. Note: Spanish rules generally allow adult cyclists on an autovía's hard shoulder unless a sign forbids it (motorways/autopistas are always closed); the name entry follows the project decision to keep it out.
+- **`access=private` stays routable (decision, 2026-12-15).** A first version also banned `access=private` ways without a bike allowance. That left out 572 more street ways (mostly service roads) and cost 30 of the 290 scan routes: the El Musel port (entry road `access=permit` and one-way, exit way 379749754 `access=private`) became a pocket you could ride into but not out of, and several port and industrial pieces were cut off, city trip 1 included. Only `access=no` is banned now.
+- **Tests:** headless Chrome, using an in-memory copy of the data: the committed geometry plus the new tags fetched from Overpass, with the 240 motorway ways added. The page's own data files were not changed. "Before" is v0.18 (its runs on the committed data). A v0.18 run on the tagged copy gave identical routes, so motorways were never used.
+
+  | Measure | v0.18 | v0.19 |
+  |---|---|---|
+  | Nodes | 88,526 | 88,357 |
+  | Links incl. transfers | 204,406 | 204,026 |
+  | `main` links | 3,740 | 3,628 |
+  | Transfers | 8,130 | 8,130 (count unchanged; 555 touch a `main` node, was 554) |
+  | Components / largest | 70 / 99.1% | 83 / 98.7% |
+  | Build time (3 runs) | 1,133 / 995 / 884 ms | 525 / 485 / 543 ms (v0.18 times were measured with two runs in parallel) |
+  | Slowest of the 300 scan trips | 314 ms | 155 ms |
+
+  - Safe-route times: Palacio 10 ms; city trips 1–5: 62, 57, 43, 62, 31 ms. Nothing near 2 s.
+- **Banned and autovía metres:** 0 m in every route (scan, 55-route test, named cases, city trips, Palacio, stand-in), by an independent test oracle and by `route.bannedDist`. Under the v0.18 code, 13 of the 290 scan routes rode a now-banned road (2,735 m in total).
+- **City-wide scan (300 pairs, seed 99):** 290 → **287 with a route**. 3 lost (110, 222, 269), 10 changed (0, 20, 98, 129, 136, 218, 223, 230, 242, 251; length −0.02 to +0.13 km, safe % within 3 points), 0 newly routed. **Every lost or changed route had used a now-banned road** under v0.18 (mostly 62–471 m of `access=no` / `bicycle=no` ways, such as the `access=no` service road of Avenida de la Costa or the `bicycle=no` pedestrian streets).
+- **Previously flagged trips:** 9, 122, 144, 175, 228 and 280 are identical to v0.18 and still flagged (83, 351, 25, 571, 181 and 351 m of main road, none on the AS-II). 110, 222 and 269 have **no route**:
+  - Both ends snap into the main network (12–40 m), but the start is in a pocket around the HC substation (Acceso a subestación HC, ~43.5154,-5.6879) whose only legal way out was the one-way AS-II and its slip roads (316 m of AS-II in each v0.18 route). Only 85–128 nodes are reachable from it. The reverse trips work, flagged (224 m, 224 m and 181 m of main road). If the AS-II name entry is removed, these three come back, flagged.
+- **55-route test:** 58 routes found, as in v0.18 (the same 2 without a route). 6 changed (24, 43, 44, 47, 53, 56; +0.01 to +0.06 km), each had ridden 62–471 m of a now-banned road. Average safe % 54.3 → 54.0, average length +0.12%. 2 flagged (20 and 46, as in v0.18). Wrong-way on streets, segregated lanes and main roads: 0 / 0 / 0 m. Overrides used against the OSM arrow: 94 m (by design).
+- **Ciclocarril against-the-flow measure, corrected:** segregated lanes are now judged only by their own tags (`oneway`, `oneway:bicycle`, as in the segregated-lane wrong-way check); the parallel-street comparison applies only to painted ciclocarril links. The Calle Toledo lane (way/1226254556, `bicycle=yes`, `oneway=no`) is legal both ways. Whole test: **0 m** (the old measure reads 75 m).
+- **Named cases and all 10 city trips** identical to v0.18, none flagged.
+- **Palacio trip:** unchanged, 1.21 km, 99%, on the park lane. **Stand-in trip:** unchanged, 2.34 km, 34%.
+- **Console:** no new errors on load or on route calculation; no "Route uses … closed to bikes" error.
+
+**v0.18 - Main Roads in the Safe-Routing Graph as a Last Resort (December 2026)**
+- `main-roads.geojson` is now the last layer of the safe-routing graph, at weight 100,000 (section 10, "Main roads in the graph (v0.18)"). A trip that can only be done over a main road now gets a route, flagged "No hay ruta segura" (v0.17 UI), instead of "no route found". Trips that were already routed are unchanged.
+- Other weights, the fast route, the GraphHopper request, the snapping results, the GPS and navigation are unchanged. The only snapping change is that main-road-only nodes are skipped, which keeps every snap as before.
+- **Graph (headless Chrome, v0.17 → v0.18):**
+
+  | Measure | v0.17 | v0.18 |
+  |---|---|---|
+  | Nodes | 86,629 | 88,526 (+1,897 nodes only on main roads) |
+  | Links incl. transfers | 200,773 | 204,406 (+3,666 main-road links, minus 33 replaced by dismounts) |
+  | `main` links | 107 | 3,740 |
+  | Transfers | 8,130 | 8,130 (identical set) |
+  | Components / largest | 102 / 98.5% | 70 / 99.1% |
+  | Contraflow links | 27 | 34 |
+  | Build time (match + build + transfers, 3 runs) | 1,092 / 953 / 863 ms | 1,133 / 995 / 884 ms |
+
+  - The node count rises because main roads have their own OSM vertices; where a main road meets a street the node is shared, so only nodes along the carriageways themselves are new.
+- **Safe-route calculation time (median of 3):** Palacio 20 → 19 ms; city trips 1–5: 168 → 173, 155 → 140, 105 → 87, 126 → 136, 61 → 77 ms. The slowest of the 300 scan trips took 314 ms (227 ms before). None is near 2 s. Both versions ran at the same time, so the times include some contention.
+- **Palacio trip:** unchanged, 1.21 km at 99%, 1,204 m on the Carril bici Parque Moreda, not flagged.
+- **City-wide scan (300 random pairs, seed 99):** 281 → **290 with a route**. **9 flagged**, all 9 newly routed (they had no route before); the other 281 routes are identical; 0 lost. Of the 10 left without a route, 9 start or end in a small island that no main road reaches either; the 10th (trip 73) has both ends in the main component but no path in the legal riding directions.
+
+  | Trip | From → to | Route | Main-road metres |
+  |---|---|---|---|
+  | 9 | 43.54025,-5.62923 → 43.51951,-5.68652 | 7.08 km, 87% | 83 (Rotonda de Roces, primary) |
+  | 110 | 43.51664,-5.68745 → 43.52516,-5.69277 | 2.66 km, 70% | 501 (Avenida de Oviedo trunk 132, Autovía Industrial trunk 315, trunk_link 54) |
+  | 122 | 43.53924,-5.68862 → 43.53482,-5.68593 | 2.09 km, 12% | 351 (trunk_link 209, Avenida Príncipe de Asturias trunk 143) |
+  | 144 | 43.51715,-5.64081 → 43.54072,-5.67443 | 7.45 km, 76% | 25 (Avenida de José Manuel Palacio, secondary) |
+  | 175 | 43.53352,-5.68971 → 43.5157,-5.65307 | 7.49 km, 51% | 571 (Príncipe de Asturias 233, trunk_link 337) |
+  | 222 | 43.51814,-5.68934 → 43.53679,-5.69594 | 4.80 km, 53% | 501 (same as 110) |
+  | 228 | 43.54754,-5.68907 → 43.51904,-5.68806 | 5.50 km, 86% | 181 (Rotonda de Roces 97, Avenida de Oviedo 85) |
+  | 269 | 43.51909,-5.68724 → 43.55182,-5.69833 | 7.04 km, 55% | 543 (Avenida de Oviedo 174, Autovía Industrial 315, trunk_link 54) |
+  | 280 | 43.54391,-5.66118 → 43.5348,-5.68579 | 4.97 km, 65% | 351 (same as 122) |
+
+  - **Looks wrong:** trips 110, 222 and 269 ride 315 m of the Autovía Oviedo–Gijón (Autovía Industrial, trunk). Cycling is normally banned on an autovía, but the export does not keep `bicycle`/`motorroad`/`access` tags, so the graph can't tell. Trip 228 starts 303 m from the nearest network node.
+- **55-route test:** 58 routes found (was 56). The 56 common routes are identical: average safe % **54.6** (unchanged), 0 changed, length change 0%. The 2 new routes (20 and 46, no route before) are both flagged: 5.74 km at 56% with 351 m of main road, and 1.70 km at 34% with 417 m. Wrong-way on streets, segregated lanes and main roads: 0 / 0 / 0 m. The ciclocarril-against parallel measure rose 9 → 75 m, all on new route 20: a segregated lane beside one-way Calle Toledo, legal by the lane's own tags (a test artefact).
+- **Named cases** (Fombica → Calzada, Emilio Tuya → Carlos III, Ventura ↔ Melquíades) and the **10 city trips**: identical routes, none flagged.
+- **Mobile 390×844, scan trip 9 (natural, no links removed):** red flag box "La única ruta pasa 80 m por vías principales" (83 m true distance, drawn red 83 m), "⚠️ Ruta menos segura 7.1 km · 28 min 🔴 87% protegida" next to the unchanged ⚡ Rápida tab, no horizontal overflow. The fast tab draws no red and carries no main-road data; the flag box stays visible while it is shown, as in v0.17. A normal trip shows no flag; "Borrar ruta" hides it.
+- **Console:** no new errors on load or on route calculation (localhost CORS for reports/reimaginaciones, favicon 404, "No safe route found" for the 10 unroutable scan pairs, one snap-distance warning).
+
+**v0.17 - Painted Lanes Unprotected, Main Roads Last Resort, "No Safe Route" Flag (December 2026)**
+- **Safe percentages are not comparable with v0.16 or earlier.** Painted ciclocarriles no longer count as protected, so the same route can now score lower. Use the v0.17 figures below as the new baseline.
+- **What changed (section 10, "Road ratings" and "No safe route flag"):**
+  - Painted ciclocarriles take the rating of the street they lie on.
+  - Busy main roads get weight 100,000.
+  - A route that still needs a main road is flagged, and the planner shows it as "Ruta menos segura".
+  - Segregated lanes, sendas, footway and street weights, the snapping, the one-way rules, transfers, GraphHopper and navigation are unchanged.
+- **Tests (headless Chrome, same data, v0.16 code → v0.17):**
+
+  | Measure | v0.16 | v0.17 |
+  |---|---|---|
+  | Graph nodes / links / transfers | 86,629 / 200,773 / 8,130 | unchanged |
+  | Components / largest | 102 / 98.5% | unchanged |
+  | Contraflow links / ciclocarril links / ciclocarril one-direction links | 27 / 174 / 142 | unchanged |
+  | 55-route test: routes found | 56 (the 55, plus route 2 since v0.16) | 56 |
+  | Average safe % (56 routes) | 62.5 | **54.6** |
+  | Routes changed | | 29 of 56 |
+  | Average length change | | +1.7% (−10.6% to +25.8%); +3.3% over the 29 changed |
+  | Routes flagged "no safe route" | | **0** |
+  | Wrong-way on streets / segregated lanes | 0 / 0 m | 0 / 0 m |
+  | Ciclocarril against the flow (parallel measure) | 80 m | 9 m |
+
+  - **Segregated-lane check:** all 29 changed routes had used a painted ciclocarril, and none of the 27 routes that hadn't changed. No route uses a ciclocarril link now: a painted lane rated as a quiet street costs the same as the street, and getting onto it from the OSM network needs a dismount, so A* takes the street or pavement beside it.
+  - **Safe % went up** on 5 of the changed routes (11, 29, 43, 44, 58), because they now reach a segregated lane instead. On the other changed routes it went down, by up to 48 points (route 38: 48 → 0%).
+- **Palacio trip.**
+  - **Points:** from the Avenida de José Manuel Palacio ciclocarril at the Parque de Moreda entrance (43.53637,-5.68897, 5 m from the lane's west end) to the far end of the Carril bici Parque Moreda (43.53916,-5.67758).
+  - **v0.16:** 1.01 km at 99% "safe", 987 m of it on the Palacio ciclocarril.
+  - **v0.17:** 1.21 km at 99%, with 1,204 m on the park lane and a 4 m dismount (not shown, since it is under 5 m). Steps: "Sigue por Carril bici Parque Moreda, 1,5 km" → "Llegada a tu destino". Not flagged.
+  - The park lane is connected at both ends, and both end nodes are in the main component: the west end joins the Carril bici de La Calzada, the east end the Carril bici de Poniente - Fomento.
+- **Named cases:** Fombica → Calzada, Emilio Tuya → Carlos III and Ventura ↔ Melquíades are identical; none is flagged.
+- **City trips:**
+
+  | Trip | v0.16 | v0.17 |
+  |---|---|---|
+  | 1 | 11.44 km, 80% (3.2 km of ciclocarril) | 11.80 km, 79% |
+  | 4 | 7.72 km, 88% | 7.71 km, 85% |
+  | Other 8 | | identical |
+
+  None is flagged.
+- **Stand-in trip** (43.5405,-5.6555 → 43.5255,-5.6625): unchanged, 2.34 km at 34%.
+- **The flag in practice:**
+  - In a city-wide scan of 300 random pairs (281 with a route), no route was flagged.
+  - Every node on a main-road ciclocarril also has a dismount or footway link, and main roads are only in the graph where a ciclocarril or the Palacio ways lie. So a trip that could only be ridden on a main road without one gets no route at all, not a flagged one.
+  - The flag and the unsafe-only view were checked at 390×844 by cutting the dismounts of one Palacio node in the test page only. The result: a red flag box, the "⚠️ Ruta menos segura · 3.7 km · 15 min · 🔴 88% protegida" tab beside the unchanged ⚡ Rápida tab, 98 m drawn red ("100 m" in the text), and no horizontal overflow. With GraphHopper failing (placeholder key), the single-route view shows the same flag and title.
+- **Console:** no new errors on load or on route calculation. The only messages are the localhost CORS and favicon errors, the GraphHopper 401, "No safe route found" for unreachable random pairs, and one snap-distance warning for a random point far from the network.
+
 **v0.16 - Shared Segments Keep the Cheaper Link (December 2026)**
 - **The bug:** when two layers added a link between the same two nodes, the layer loaded last won. Footways overwrote 3,309 of the 3,441 lane segments, which were routed as pavements (weight 2) and drawn orange.
 - **The fix:** `safeRoutingBuildGraph()` now keeps the cheaper link with its own type, name, direction and flags (section 10). Weights, one-way rules, snapping, distances and navigation are unchanged.
@@ -1392,4 +1546,4 @@ git clone https://github.com/mishkoyu/oxmap-backend
 
 ---
 
-*Last updated: December 2026 (v0.16)*
+*Last updated: December 2026 (v0.19)*
