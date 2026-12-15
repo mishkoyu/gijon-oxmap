@@ -37,7 +37,8 @@
         "pedestrian",
         "service"
       ],
-      "tiled": false
+      "tiled": false,
+      "exported_at": "2026-12-15T13:27:49Z"
     },
     "footways.geojson": {
       "features": 8030,
@@ -49,8 +50,10 @@
       "tiled": false
     },
     "main-roads.geojson": {
-      "features": 882,
+      "features": 1122,
       "highway": [
+        "motorway",
+        "motorway_link",
         "trunk",
         "trunk_link",
         "primary",
@@ -63,6 +66,10 @@
         "highway",
         "name",
         "oneway",
+        "motorroad",
+        "bicycle",
+        "access",
+        "motorcar",
         "oneway:bicycle",
         "junction",
         "cycleway",
@@ -73,8 +80,8 @@
         "cycleway:right:oneway",
         "cycleway:both:oneway"
       ],
-      "use": "matching only (ciclocarril direction), not routed on",
-      "exported_at": "2026-12-14T11:35:03Z"
+      "use": "ciclocarril direction and rating; last-resort routing layer (ways closed to bikes are left out of the graph)",
+      "exported_at": "2026-12-15T13:27:49Z"
     }
   }
 }
